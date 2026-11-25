@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ROV Control</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #0e1319; --panel: #171e27; --line: #263140; --text: #e6edf5; --dim: #8394a8;
+    --ok: #3ddc84; --warn: #ffb020; --bad: #ff5468; --accent: #4cc2ff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.4 "Segoe UI", system-ui, sans-serif; }
+  header { display: flex; align-items: center; gap: 14px; padding: 10px 18px;
+           background: var(--panel); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  header h1 { font-size: 18px; margin: 0; letter-spacing: .5px; }
+  .pill { padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+          border: 1px solid var(--line); color: var(--dim); background: #10161d; }
+  .pill.on { color: #04210f; background: var(--ok); border-color: var(--ok); }
+  .pill.warn { color: #2b1a00; background: var(--warn); border-color: var(--warn); }
+  .pill.bad { color: #2a0008; background: var(--bad); border-color: var(--bad); }
+  .spacer { flex: 1; }
+  main { display: grid; grid-template-columns: minmax(380px, 1fr) minmax(420px, 1fr);
+         gap: 16px; padding: 16px; align-items: start; }
+  @media (max-width: 960px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+          padding: 14px; margin-bottom: 14px; }
+  .card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 1px;
+             color: var(--dim); margin: 0 0 10px; font-weight: 600; }
+
+  /* robot view */
+  #robotWrap { position: relative; width: 100%; max-width: 620px; margin: 0 auto;
+               aspect-ratio: 764 / 1024; border-radius: 10px; overflow: hidden;
+               background: #222 center/cover no-repeat; touch-action: none; }
+  #robotWrap img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill;
+                   filter: brightness(.55) saturate(.9); }
+  .frontTag { position: absolute; top: 6px; left: 50%; transform: translateX(-50%);
+              background: rgba(0,0,0,.6); padding: 2px 10px; border-radius: 8px;
+              font-size: 11px; letter-spacing: 2px; z-index: 5; }
+  .motor { position: absolute; transform: translate(-50%, -50%); width: 118px;
+           text-align: center; cursor: grab; user-select: none; z-index: 10; }
+  .motor .ring { width: 58px; height: 58px; margin: 0 auto; border-radius: 50%;
+                 display: grid; place-items: center; font-size: 34px; line-height: 1;
+                 background: rgba(10,14,20,.82); border: 3px solid #5b6a7c; color: #5b6a7c;
+                 box-shadow: 0 0 0 2px rgba(0,0,0,.5); }
+  .motor.fwd .ring { border-color: var(--ok); color: var(--ok); box-shadow: 0 0 14px var(--ok); }
+  .motor.rev .ring { border-color: var(--warn); color: var(--warn); box-shadow: 0 0 14px var(--warn); }
+  .motor .ring span { display: inline-block; animation: spin var(--dur, 0s) linear infinite;
+                      animation-direction: var(--dir, normal); }
+  .motor.idle .ring span { animation: none; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .motor .tag { margin-top: 3px; padding: 2px 4px; border-radius: 6px; font-size: 11px;
+                background: rgba(8,12,17,.85); }
+  .motor .tag b { font-size: 12px; }
+  .motor .tag .dim { color: var(--dim); }
+  .motor.dragging { cursor: grabbing; }
+  .hint { color: var(--dim); font-size: 12px; margin-top: 8px; text-align: center; }
+
+  /* readouts */
+  .readouts { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .readout { background: #10161d; border: 1px solid var(--line); border-radius: 10px;
+             padding: 10px; text-align: center; }
+  .readout .v { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .readout .l { color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: 1px; }
+  .readout .u { color: var(--dim); font-size: 12px; }
+  .gauges { display: flex; gap: 14px; justify-content: space-around; margin-top: 12px; flex-wrap: wrap; }
+  .gauge { text-align: center; }
+  .gauge svg { width: 130px; height: 130px; }
+  .gauge .l { color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: 1px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .modeBig { font-size: 26px; font-weight: 800; letter-spacing: 1px; color: var(--accent); }
+  .modeSub { color: var(--dim); font-size: 12px; margin-bottom: 8px; }
+
+  /* controls */
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+  button { background: #22303f; color: var(--text); border: 1px solid #33465c; border-radius: 8px;
+           padding: 8px 12px; font: inherit; font-weight: 600; cursor: pointer; }
+  button:hover { background: #2b3d51; }
+  button:active { transform: translateY(1px); }
+  button.go { background: #12402a; border-color: #1f7a4d; }
+  button.go:hover { background: #185236; }
+  button.stop { background: #4a1a22; border-color: #8c2f3d; }
+  button.stop:hover { background: #5c212b; }
+  button.estop { background: var(--bad); color: #fff; border-color: #ff8090; font-size: 15px; padding: 8px 18px; }
+  input[type=number], input[type=text] { background: #10161d; color: var(--text); border: 1px solid var(--line);
+           border-radius: 8px; padding: 7px 9px; font: inherit; width: 90px; }
+  input.cmd { flex: 1; min-width: 160px; width: auto; }
+  .lbl { color: var(--dim); font-size: 12px; min-width: 62px; }
+  #log { background: #0a0e13; border: 1px solid var(--line); border-radius: 8px; height: 190px;
+         overflow-y: auto; padding: 8px; font: 12px/1.45 Consolas, monospace; white-space: pre-wrap; }
+  #log .in { color: var(--accent); } #log .st { color: #b9c6d6; }
+</style>
+</head>
+<body>
+<header>
+  <h1>ROV CONTROL</h1>
+  <span id="pLink" class="pill">NO TELEMETRY</span>
+  <span id="pArm" class="pill">DISARMED</span>
+  <span id="pEstop" class="pill">E-STOP</span>
+  <span class="pill" id="pMode">IDLE</span>
+  <span class="spacer"></span>
+  <button class="estop" onclick="send('estop')">EMERGENCY STOP</button>
+</header>
+
+<main>
+  <section>
+    <div class="card">
+      <h2>Robot &middot; live thrusters (drag a badge to match the real position)</h2>
+      <div id="robotWrap">
+        <img id="robotImg" src="/robot.jpg" alt="robot" onerror="this.style.display='none'">
+        <div class="frontTag">FRONT</div>
+      </div>
+      <div class="hint">
+        Spin arrow: <b style="color:var(--ok)">green</b> = positive PWM (above 1500 &micro;s, clockwise),
+        <b style="color:var(--warn)">orange</b> = negative PWM (anticlockwise), grey = stopped.
+        Use the &#8635;/&#8634; toggle (click the arrow) if a propeller turns the opposite way.
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="card">
+      <h2>Current mode</h2>
+      <div class="modeBig" id="modeBig">IDLE</div>
+      <div class="modeSub" id="modeSub">waiting for telemetry...</div>
+      <div class="chips" id="modeChips"></div>
+    </div>
+
+    <div class="card">
+      <h2>Yaw hold debug (for PID tuning)</h2>
+      <div class="readouts">
+        <div class="readout"><div class="l">Target</div><div class="v" id="yTarget">--</div><div class="u">deg</div></div>
+        <div class="readout"><div class="l">Yaw now</div><div class="v" id="yNow">--</div><div class="u">deg</div></div>
+        <div class="readout"><div class="l">Error</div><div class="v" id="yErr">--</div><div class="u">deg</div></div>
+        <div class="readout"><div class="l">Correct</div><div class="v" id="yDir">--</div><div class="u" id="yCmd">cmd</div></div>
+      </div>
+      <div class="modeSub" id="yHelp" style="margin-top:8px">
+        Start yawhold on, then twist. Target stays fixed. Error grows when you twist.
+        L/R = which way the PID is commanding a yaw correction. Quiet motors near target is normal.
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Live sensors</h2>
+      <div class="readouts">
+        <div class="readout"><div class="l">Depth</div><div class="v" id="rDepth">--</div><div class="u">m</div></div>
+        <div class="readout"><div class="l">Roll</div><div class="v" id="rRoll">--</div><div class="u">deg</div></div>
+        <div class="readout"><div class="l">Pitch</div><div class="v" id="rPitch">--</div><div class="u">deg</div></div>
+        <div class="readout"><div class="l">Yaw</div><div class="v" id="rYaw">--</div><div class="u">deg</div></div>
+      </div>
+      <div class="gauges">
+        <div class="gauge">
+          <svg viewBox="-70 -70 140 140" id="gCompass">
+            <circle r="62" fill="#10161d" stroke="#33465c" stroke-width="2"/>
+            <g id="compassRose" style="transition: transform .15s linear">
+              <text y="-44" text-anchor="middle" fill="#ff5468" font-size="13" font-weight="700">N</text>
+              <text y="52" text-anchor="middle" fill="#8394a8" font-size="11">S</text>
+              <text x="48" y="4" text-anchor="middle" fill="#8394a8" font-size="11">E</text>
+              <text x="-48" y="4" text-anchor="middle" fill="#8394a8" font-size="11">W</text>
+            </g>
+            <polygon points="0,-34 7,10 0,4 -7,10" fill="#4cc2ff"/>
+          </svg>
+          <div class="l">Heading</div>
+        </div>
+        <div class="gauge">
+          <svg viewBox="-70 -70 140 140">
+            <defs><clipPath id="clipH"><circle r="60"/></clipPath></defs>
+            <g clip-path="url(#clipH)">
+              <g id="horizon" style="transition: transform .15s linear">
+                <rect x="-200" y="-200" width="400" height="200" fill="#2d6ea8"/>
+                <rect x="-200" y="0" width="400" height="200" fill="#7a5a2f"/>
+                <line x1="-200" y1="0" x2="200" y2="0" stroke="#fff" stroke-width="2"/>
+              </g>
+            </g>
+            <circle r="60" fill="none" stroke="#33465c" stroke-width="3"/>
+            <path d="M-26 0 H-8 M8 0 H26 M0 -3 V3" stroke="#ffb020" stroke-width="3" fill="none"/>
+          </svg>
+          <div class="l">Attitude (roll / pitch)</div>
+        </div>
+      </div>
+      <div class="chips" id="flagChips" style="margin-top:12px"></div>
+    </div>
+
+    <div class="card">
+      <h2>Controls</h2>
+      <div class="row">
+        <button onclick="send('clear')">Clear E-Stop</button>
+        <button class="go" onclick="send('arm')">ARM</button>
+        <button onclick="send('disarm')">Disarm</button>
+        <button class="stop" onclick="send('mstop');send('vstop')">Stop motion</button>
+      </div>
+      <div class="row">
+        <span class="lbl">Depth</span>
+        <input type="number" id="depthIn" value="0.30" min="0" max="5" step="0.05"> m
+        <button class="go" onclick="send('depth '+val('depthIn'))">Hold depth</button>
+        <button onclick="send('hold off')">Hold off</button>
+      </div>
+      <div class="row">
+        <span class="lbl">Vertical</span>
+        <button onclick="send('rise on')">Rise</button>
+        <button onclick="send('dive on')">Dive</button>
+        <button class="stop" onclick="send('vstop')">V-stop</button>
+      </div>
+      <div class="row">
+        <span class="lbl">Move</span>
+        <button onclick="send('forward on')">&#8593; Forward</button>
+        <button onclick="send('backward on')">&#8595; Backward</button>
+        <button class="go" onclick="send('cruise on')">Cruise (straight)</button>
+        <button class="go" onclick="send('cruiseback on')">Cruise back</button>
+        <button class="go" onclick="send('yawhold on')">Yaw hold (tune)</button>
+        <button onclick="send('strafe left')">&#8592; Strafe L</button>
+        <button onclick="send('strafe right')">Strafe R &#8594;</button>
+      </div>
+      <div class="row">
+        <span class="lbl">Turn</span>
+        <input type="number" id="turnIn" value="90" min="1" max="180" step="5"> deg
+        <button onclick="send('left '+val('turnIn'))">&#8634; Left</button>
+        <button onclick="send('right '+val('turnIn'))">Right &#8635;</button>
+        <button onclick="send('yaw180')">180&deg;</button>
+      </div>
+      <div class="row">
+        <span class="lbl">Command</span>
+        <input type="text" id="cmdIn" class="cmd" placeholder="any console command: pid 0.2 0 0, m5+, s6-, yawdir -, help ...">
+        <button onclick="sendBox()">Send</button>
+      </div>
+      <div id="log"></div>
+    </div>
+  </section>
+</main>
+
+<script>
+const MOTORS = [
+  { id: 1, name: 'V-FL', kind: 'v', pos: [133/764, 415/1024] },
+  { id: 2, name: 'V-FR', kind: 'v', pos: [655/764, 430/1024] },
+  { id: 3, name: 'V-RL', kind: 'v', pos: [130/764, 705/1024] },
+  { id: 4, name: 'V-RR', kind: 'v', pos: [625/764, 710/1024] },
+  { id: 5, name: 'H-FL', kind: 'h', pos: [150/764, 215/1024] },
+  { id: 6, name: 'H-FR', kind: 'h', pos: [660/764, 248/1024] },
+  { id: 7, name: 'H-RL', kind: 'h', pos: [130/764, 850/1024] },
+  { id: 8, name: 'H-RR', kind: 'h', pos: [605/764, 865/1024] },
+];
+const NEUTRAL = 1500, DEAD = 12;
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+};
+let positions = store.get('rovMotorPos', {});
+let invert = store.get('rovSpinInvert', {});
+const wrap = document.getElementById('robotWrap');
+const $ = id => document.getElementById(id);
+const val = id => $(id).value;
+
+/* ---------- build motor badges ---------- */
+const badges = {};
+MOTORS.forEach(m => {
+  const el = document.createElement('div');
+  el.className = 'motor idle';
+  el.innerHTML = '<div class="ring" title="click to flip CW/CCW display for this prop"><span>&#8635;</span></div>' +
+                 '<div class="tag"><b>M' + m.id + '</b> <span class="dim">' + m.name + '</span>' +
+                 '<div class="pwm">1500 &micro;s</div><div class="dirTxt dim">stopped</div></div>';
+  wrap.appendChild(el);
+  badges[m.id] = el;
+  placeBadge(m);
+
+  let drag = null, moved = false;
+  el.addEventListener('pointerdown', e => {
+    drag = true; moved = false; el.setPointerCapture(e.pointerId); el.classList.add('dragging');
+  });
+  el.addEventListener('pointermove', e => {
+    if (!drag) return;
+    moved = true;
+    const r = wrap.getBoundingClientRect();
+    const x = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+    const y = Math.min(1, Math.max(0, (e.clientY - r.top) / r.height));
+    positions[m.id] = [x, y];
+    placeBadge(m);
+  });
+  el.addEventListener('pointerup', e => {
+    drag = null; el.classList.remove('dragging');
+    if (moved) store.set('rovMotorPos', positions);
+    else { invert[m.id] = !invert[m.id]; store.set('rovSpinInvert', invert); lastState && render(lastState); }
+  });
+});
+function placeBadge(m) {
+  const p = positions[m.id] || m.pos;
+  badges[m.id].style.left = (p[0] * 100) + '%';
+  badges[m.id].style.top = (p[1] * 100) + '%';
+}
+
+/* ---------- chips ---------- */
+const MODE_CHIPS = ['IDLE','FORWARD','BACKWARD','CRUISE','CRUISE BACK','YAW HOLD','TURN LEFT','TURN RIGHT','STRAFE LEFT','STRAFE RIGHT','DEPTH HOLD','RISE','DIVE'];
+$('modeChips').innerHTML = MODE_CHIPS.map(n => '<span class="pill" data-mode="' + n + '">' + n + '</span>').join('');
+const FLAG_GOOD = ['ARMED','LINK_OK','DEPTH_VALID','ATTITUDE_VALID','YAW_VALID','DEPTH_HOLD_ACTIVE','IMU_DETECTED','DEPTH_DETECTED','MAG_DETECTED'];
+const FLAG_BAD = ['FAILSAFE','SENSOR_FAULT','CONTROL_FAULT','CRC_ERROR'];
+$('flagChips').innerHTML = FLAG_GOOD.concat(FLAG_BAD).map(n => '<span class="pill" data-flag="' + n + '">' + n + '</span>').join('');
+
+/* ---------- rendering ---------- */
+let lastState = null, lastLogId = 0;
+
+function f(v, d) { return (v === null || v === undefined) ? '--' : v.toFixed(d); }
+
+function deriveMode(s) {
+  const mt = s.motors, pwm = mt.pwm, sg = mt.signs;
+  const logical = i => (pwm[i] - NEUTRAL) * sg[i];
+  const active = new Set();
+  let big = 'IDLE', sub = [];
+  const flags = s.telemetry ? s.telemetry.flags : [];
+  const m = mt.motion_mode;
+  if (m === 1) { active.add('FORWARD'); big = 'FORWARD'; }
+  else if (m === 2) { active.add('BACKWARD'); big = 'BACKWARD'; }
+  else if (m === 6) { active.add('CRUISE'); big = 'CRUISE'; }
+  else if (m === 7) { active.add('CRUISE BACK'); big = 'CRUISE BACK'; }
+  else if (m === 8) { active.add('YAW HOLD'); big = 'YAW HOLD'; }
+  else if (m === 3) {
+    const y = logical(4);               // FL: positive logical thrust = turn right
+    if (Math.abs(y) > DEAD) {
+      const right = y > 0;
+      active.add(right ? 'TURN RIGHT' : 'TURN LEFT');
+      big = right ? 'TURN RIGHT' : 'TURN LEFT';
+    } else { big = 'TURNING...'; }
+    if (s.last_motion_cmd) sub.push('cmd: ' + s.last_motion_cmd);
+  }
+  else if (m === 4) { active.add('STRAFE LEFT'); big = 'STRAFE LEFT'; }
+  else if (m === 5) { active.add('STRAFE RIGHT'); big = 'STRAFE RIGHT'; }
+  if (mt.vertical_mode === 1) { active.add('RISE'); big = (m ? big + ' + ' : '') + 'RISE'; }
+  else if (mt.vertical_mode === 2) { active.add('DIVE'); big = (m ? big + ' + ' : '') + 'DIVE'; }
+  else if (flags.includes('DEPTH_HOLD_ACTIVE')) {
+    active.add('DEPTH HOLD');
+    big = (m ? big + ' + ' : '') + 'DEPTH HOLD';
+    sub.push('target ' + f(s.command.depth_target_m, 2) + ' m');
+  }
+  if (active.size === 0) active.add('IDLE');
+  if (!s.telemetry) sub.push('waiting for telemetry...');
+  else if (s.command.estop) sub.push('emergency stop is active (use Clear E-Stop, then ARM)');
+  else if (!s.command.armed) sub.push('disarmed');
+  return { active, big, sub: sub.join(' | ') };
+}
+
+function render(s) {
+  lastState = s;
+  const t = s.telemetry;
+  const fresh = t && t.age_s < 1.5;
+  const pLink = $('pLink');
+  pLink.textContent = !t ? 'NO TELEMETRY' : (fresh ? 'LINK OK' : 'STALE ' + t.age_s.toFixed(1) + 's');
+  pLink.className = 'pill ' + (!t ? '' : (fresh ? 'on' : 'warn'));
+  $('pArm').textContent = s.command.armed ? 'ARMED' : 'DISARMED';
+  $('pArm').className = 'pill ' + (s.command.armed ? 'on' : '');
+  $('pEstop').textContent = s.command.estop ? 'E-STOP ACTIVE' : 'E-STOP CLEAR';
+  $('pEstop').className = 'pill ' + (s.command.estop ? 'bad' : 'on');
+
+  if (t) {
+    $('rDepth').textContent = f(t.depth_m, 3);
+    $('rRoll').textContent = f(t.roll, 1);
+    $('rPitch').textContent = f(t.pitch, 1);
+    $('rYaw').textContent = f(t.yaw, 1);
+    $('compassRose').setAttribute('transform', 'rotate(' + (-t.yaw) + ')');
+    const pitchPx = Math.max(-40, Math.min(40, t.pitch * 1.2));
+    $('horizon').setAttribute('transform', 'rotate(' + (-t.roll) + ') translate(0 ' + pitchPx + ')');
+    document.querySelectorAll('#flagChips .pill').forEach(el => {
+      const on = t.flags.includes(el.dataset.flag);
+      const bad = FLAG_BAD.includes(el.dataset.flag);
+      el.className = 'pill' + (on ? (bad ? ' bad' : ' on') : '');
+    });
+  }
+
+  const mode = deriveMode(s);
+  $('modeBig').textContent = mode.big;
+  $('modeSub').textContent = mode.sub;
+  $('pMode').textContent = mode.big;
+  $('pMode').className = 'pill ' + (mode.big === 'IDLE' ? '' : 'on');
+  document.querySelectorAll('#modeChips .pill').forEach(el => {
+    el.className = 'pill' + (mode.active.has(el.dataset.mode) ? ' on' : '');
+  });
+
+  const yd = s.yaw_dbg;
+  if (yd && yd.active) {
+    $('yTarget').textContent = f(yd.target_deg, 1);
+    $('yNow').textContent = f(yd.yaw_deg, 1);
+    $('yErr').textContent = f(yd.error_deg, 1);
+    const dirMap = { L: 'LEFT', R: 'RIGHT', H: 'HOLD' };
+    $('yDir').textContent = dirMap[yd.correct_dir] || yd.correct_dir;
+    $('yCmd').textContent = 'u=' + yd.yaw_cmd_permille;
+    $('yHelp').textContent =
+      'Target locked. Twist the hull: error should grow, Correct becomes LEFT/RIGHT, M5–M8 spin. ' +
+      'If yaw-now barely changes while you twist 90°, the magnetometer is the problem.';
+  } else {
+    $('yTarget').textContent = '--';
+    $('yNow').textContent = '--';
+    $('yErr').textContent = '--';
+    $('yDir').textContent = '--';
+    $('yCmd').textContent = 'cmd';
+  }
+
+  const pwm = s.motors.pwm, sg = s.motors.signs;
+  const stale = s.motors.age_s === null || s.motors.age_s > 2;
+  MOTORS.forEach((m, i) => {
+    const el = badges[m.id];
+    const delta = pwm[i] - NEUTRAL;
+    const mag = Math.abs(delta);
+    const moving = !stale && mag > DEAD;
+    el.className = 'motor ' + (!moving ? 'idle' : (delta > 0 ? 'fwd' : 'rev'));
+    // positive PWM = clockwise by default; flip per prop with the click toggle
+    const cw = (delta > 0) !== !!invert[m.id];
+    const dur = moving ? Math.max(0.25, 1.6 - (mag / 300) * 1.35) : 0;
+    const ring = el.querySelector('.ring');
+    ring.style.setProperty('--dur', dur + 's');
+    ring.style.setProperty('--dir', cw ? 'normal' : 'reverse');
+    ring.firstChild.innerHTML = cw ? '&#8635;' : '&#8634;';
+    el.querySelector('.pwm').innerHTML = stale ? '-- &micro;s' : (pwm[i] + ' &micro;s');
+    let txt = 'stopped';
+    if (moving) {
+      const logical = delta * sg[i];
+      let push;
+      if (m.kind === 'v') push = logical > 0 ? 'pushes DOWN' : 'pushes UP';
+      else push = logical > 0 ? 'thrust FWD' : 'thrust REV';
+      txt = (cw ? 'CW' : 'CCW') + ' &middot; ' + push;
+    }
+    el.querySelector('.dirTxt').innerHTML = stale && s.telemetry ? 'no motor data' : txt;
+  });
+
+  if (s.log && s.log.length) {
+    const box = $('log');
+    s.log.forEach(e => {
+      const d = document.createElement('div');
+      d.className = e.text.startsWith('>>') ? 'in' : (e.text.startsWith('STM32') ? 'st' : '');
+      d.textContent = e.text;
+      box.appendChild(d);
+    });
+    while (box.childNodes.length > 200) box.removeChild(box.firstChild);
+    box.scrollTop = box.scrollHeight;
+  }
+  lastLogId = s.log_id;
+}
+
+async function poll() {
+  try {
+    const r = await fetch('/api/state?since=' + lastLogId, { cache: 'no-store' });
+    render(await r.json());
+  } catch (e) {
+    $('pLink').textContent = 'GUI SERVER OFFLINE';
+    $('pLink').className = 'pill bad';
+  }
+  setTimeout(poll, 200);
+}
+
+async function send(line) {
+  try {
+    await fetch('/api/cmd', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ line }) });
+  } catch (e) { /* shown by poll() */ }
+}
+function sendBox() {
+  const el = $('cmdIn');
+  if (el.value.trim()) { send(el.value.trim()); el.value = ''; }
+}
+$('cmdIn').addEventListener('keydown', e => { if (e.key === 'Enter') sendBox(); });
+poll();
+</script>
+</body>
+</html>
