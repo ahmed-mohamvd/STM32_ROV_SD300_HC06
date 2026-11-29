@@ -35,9 +35,14 @@
 #include "depth_sensor_service.h"
 #include "pid_controller.h"
 #include "yaw_controller.h"
+#include "pitch_controller.h"
 #include "kalman_1d.h"
 #include "i2c.h"
+#if APP_USE_BNO055
+#include "bno055.h"
+#else
 #include "mpu6050.h"
+#endif
 #include "movement.h"
 #include "usart.h"
 #include "queue.h"
@@ -45,6 +50,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 /* USER CODE END Includes */
 
@@ -73,8 +79,23 @@ typedef enum
   MOTION_MODE_STRAFE_RIGHT = 5,
   MOTION_MODE_CRUISE = 6,        /* forward + heading PID (straight line) */
   MOTION_MODE_CRUISE_BACK = 7,   /* backward + heading PID */
-  MOTION_MODE_HEADING_HOLD = 8   /* yaw PID only — home tuning, no surge */
+  MOTION_MODE_HEADING_HOLD = 8,  /* yaw PID only — home tuning, no surge */
+  MOTION_MODE_OPEN_YAW = 9,      /* open-loop yaw (video hardcoded turn) */
+  MOTION_MODE_PITCH_HOLD = 10    /* pitch PID only — tip hull, no surge/yaw */
 } MotionMode_t;
+
+#if APP_VIDEO_MISSION_ENABLED
+typedef enum
+{
+  VIDEO_PHASE_IDLE = 0,
+  VIDEO_PHASE_DEPTH_SETTLE = 1,  /* wait for depth band, then latch yaw */
+  VIDEO_PHASE_OUTBOUND = 2,      /* cruise forward for leg time */
+  VIDEO_PHASE_TURN180 = 3,       /* IMU closed-loop 180 after outbound */
+  VIDEO_PHASE_RETURN = 4,        /* cruise forward back toward start */
+  VIDEO_PHASE_HARD_TURN = 5,     /* timed open-loop yaw (no IMU 180) */
+  VIDEO_PHASE_POST_TURN_SETTLE = 6 /* quiet, then latch NEW IMU heading */
+} VideoPhase_t;
+#endif
 
 /* USER CODE END PTD */
 
@@ -126,6 +147,10 @@ static volatile uint8_t motionMode = (uint8_t)MOTION_MODE_OFF;
 static volatile uint8_t yawTurnStartRequest = 0U;
 /* Latch current mag yaw once when forward/back/strafe starts. */
 static volatile uint8_t headingHoldStartRequest = 0U;
+#if APP_PITCH_HOLD_ENABLED
+static volatile uint8_t pitchHoldStartRequest = 0U;
+static volatile int8_t livePitchDirection = (int8_t)APP_PITCH_HOLD_DIRECTION;
+#endif
 /* Requested yaw turn, degrees; > 0 = right (clockwise), < 0 = left. */
 static volatile float yawTurnDeltaDeg = 180.0f;
 /* Heading polarity: +1 if measured yaw grows when turning right. */
@@ -134,6 +159,21 @@ static volatile int8_t liveYawDirection = (int8_t)APP_YAW_HOLD_DIRECTION;
 static volatile uint8_t motionMissionLatched = 0U;
 /* 1 = waiting for depth settle before yaw latch + surge. */
 static volatile uint8_t cruiseAwaitDepthSettle = 0U;
+#if APP_VIDEO_MISSION_ENABLED
+static volatile uint8_t videoPhase = (uint8_t)VIDEO_PHASE_IDLE;
+static volatile uint32_t videoLegDurationMs = 0U;
+static volatile int32_t videoDepthSetpointMm = 0;
+static volatile uint8_t videoDepthRequest = 0U;
+/* 1 = open-loop timed yaw turn; 0 = IMU YAW180 path. */
+static volatile uint8_t videoUseHardTurn = 0U;
+static volatile uint32_t videoHardTurnMs = 0U;
+static volatile int16_t videoHardYawPermille =
+    (int16_t)APP_VIDEO_HC_DEFAULT_YAW_PERMILLE;
+static volatile uint32_t videoPostSettleMs =
+    (uint32_t)(APP_VIDEO_HC_DEFAULT_SETTLE_S * 1000.0f);
+/* 1 = RETURN leg must StartHold a NEW yaw before surge resumes. */
+static volatile uint8_t videoReturnHeadingPending = 0U;
+#endif
 #endif
 /* Last PWM values (us) sent to M1..M8, shown by the GUI via "MOT" lines. */
 static volatile uint16_t motorPwmSnapshot[8] =
@@ -144,6 +184,12 @@ static volatile int16_t yawDbgTargetCdeg = 0;
 static volatile int16_t yawDbgMeasuredCdeg = 0;
 static volatile int16_t yawDbgErrorCdeg = 0;
 static volatile int16_t yawDbgCmdPermille = 0;
+/* Live depth-hold debug for the PC (DEPTHDBG lines). */
+static volatile uint8_t depthDbgActive = 0U;
+static volatile int32_t depthDbgSetMm = 0;
+static volatile int32_t depthDbgMeasMm = 0;
+static volatile int32_t depthDbgErrMm = 0;
+static volatile int16_t depthDbgHeavePermille = 0;
 /* IMU raw for logging: accel milli-g, gyro centi-deg/s, attitude cdeg. */
 static volatile int16_t imuDbgAccelXMg = 0;
 static volatile int16_t imuDbgAccelYMg = 0;
@@ -157,14 +203,24 @@ static QueueHandle_t yawPidTuneQueueHandle;
 static volatile float liveYawPidKp = APP_YAW_HOLD_KP;
 static volatile float liveYawPidKi = APP_YAW_HOLD_KI;
 static volatile float liveYawPidKd = APP_YAW_HOLD_KD;
+#if APP_PITCH_HOLD_ENABLED
+static QueueHandle_t pitchPidTuneQueueHandle;
+static volatile float livePitchPidKp = APP_PITCH_HOLD_KP;
+static volatile float livePitchPidKi = APP_PITCH_HOLD_KI;
+static volatile float livePitchPidKd = APP_PITCH_HOLD_KD;
+#endif
 static uint8_t commUartRxByte;
 static SemaphoreHandle_t commUartTxMutexHandle;
 static SemaphoreHandle_t commUartTxDoneSemaphoreHandle;
 static osThreadId_t telemetryTaskHandle;
 static osThreadId_t sensorTaskHandle;
 static osThreadId_t controlSafetyTaskHandle;
+#if APP_USE_BNO055
+static BNO055_t bno055;
+#else
 extern MPU6050_t mpu6050;
 static HW290_Magnetometer_t hw290Magnetometer;
+#endif
 static const osThreadAttr_t telemetryTaskAttributes = {
   .name = "telemetryTask",
   .stack_size = 256U * 4U,
@@ -207,16 +263,33 @@ static bool ParseFloatToken(const char *text, float *out_value,
                             const char **end_out);
 static bool ParseTurnCommand(const char *command, const char *name,
                              float *deg_out);
+#if APP_VIDEO_MISSION_ENABLED
+static bool ParseStartVideoCommand(const char *command, float *depth_m,
+                                   float *time_s);
+static bool ParseVideoHardCodedCommand(const char *command, float *depth_m,
+                                       float *leg_s, float *turn_s,
+                                       float *yaw_permille, float *settle_s);
+static void VideoMission_Clear(void);
+#endif
 static bool ParseDepthPidCommand(const char *command,
                                  bool *has_values,
                                  PidTuneRequest_t *values);
 static bool ParseYawPidCommand(const char *command,
                                bool *has_values,
                                PidTuneRequest_t *values);
+#if APP_PITCH_HOLD_ENABLED
+static bool ParsePitchPidCommand(const char *command,
+                                 bool *has_values,
+                                 PidTuneRequest_t *values);
+static void SendPitchPidGainsMessage(float kp, float ki, float kd);
+#endif
 static void SendDepthPidGainsMessage(float kp, float ki, float kd);
 static void SendYawPidGainsMessage(float kp, float ki, float kd);
 static int16_t Sensor_DegreesToCentidegrees(float degrees);
 static int32_t Sensor_MetresToMillimetres(float metres);
+#if APP_USE_BNO055
+static float Sensor_Heading360ToYaw180(float heading_deg);
+#endif
 /* USER CODE END FunctionPrototypes */
 
 void StartLedTask(void *argument);
@@ -268,8 +341,15 @@ void MX_FREERTOS_Init(void) {
   motorTestQueueHandle = xQueueCreate(1U, sizeof(MotorTestRequest_t));
   pidTuneQueueHandle = xQueueCreate(1U, sizeof(PidTuneRequest_t));
   yawPidTuneQueueHandle = xQueueCreate(1U, sizeof(PidTuneRequest_t));
+#if APP_PITCH_HOLD_ENABLED
+  pitchPidTuneQueueHandle = xQueueCreate(1U, sizeof(PidTuneRequest_t));
+#endif
   if ((commUartRxQueueHandle == NULL) || (motorTestQueueHandle == NULL) ||
-      (pidTuneQueueHandle == NULL) || (yawPidTuneQueueHandle == NULL))
+      (pidTuneQueueHandle == NULL) || (yawPidTuneQueueHandle == NULL)
+#if APP_PITCH_HOLD_ENABLED
+      || (pitchPidTuneQueueHandle == NULL)
+#endif
+     )
   {
     Error_Handler();
   }
@@ -377,7 +457,21 @@ void StartUartTask(void *argument)
   static const uint8_t cruiseMessage[] = "CRUISE ON\r\n";
   static const uint8_t cruiseBackMessage[] = "CRUISEBACK ON\r\n";
   static const uint8_t yawHoldMessage[] = "YAWHOLD ON\r\n";
+#if APP_PITCH_HOLD_ENABLED
+  static const uint8_t pitchHoldMessage[] = "PITCHHOLD ON\r\n";
+  static uint8_t pitchDirMessage[] = "PITCHDIR+\r\n";
+#endif
   static const uint8_t yaw180Message[] = "YAW180 ON\r\n";
+#if APP_VIDEO_MISSION_ENABLED
+  static const uint8_t videoStartMessage[] = "VIDEO START\r\n";
+  static const uint8_t videoHcStartMessage[] = "VIDEOHC START\r\n";
+  static const uint8_t videoBadMessage[] = "VIDEO BAD\r\n";
+  float videoDepthM = 0.0f;
+  float videoTimeS = 0.0f;
+  float videoTurnS = 0.0f;
+  float videoYawSpeed = 0.0f;
+  float videoSettleS = 0.0f;
+#endif
   static const uint8_t leftMessage[] = "LEFT ON\r\n";
   static const uint8_t rightMessage[] = "RIGHT ON\r\n";
   static const uint8_t strafeLeftMessage[] = "SLEFT ON\r\n";
@@ -386,7 +480,7 @@ void StartUartTask(void *argument)
   static const uint8_t mstopMessage[] = "MSTOP\r\n";
   static const uint8_t yawPidBusyMessage[] = "YAWPID BUSY\r\n";
   static const uint8_t yawPidBadMessage[] = "YAWPID BAD\r\n";
-  char command[48];
+  char command[72];
   size_t commandIndex = 0U;
   uint8_t receivedByte;
   CommParser_t binaryParser;
@@ -660,6 +754,9 @@ void StartUartTask(void *argument)
         cruiseAwaitDepthSettle = 0U;
         yawTurnStartRequest = 0U;
         headingHoldStartRequest = 0U;
+#if APP_VIDEO_MISSION_ENABLED
+        VideoMission_Clear();
+#endif
 #endif
         verticalForceMode = 1;
         CommTest_UART_SendText(riseMessage, sizeof(riseMessage) - 1U);
@@ -672,6 +769,9 @@ void StartUartTask(void *argument)
         cruiseAwaitDepthSettle = 0U;
         yawTurnStartRequest = 0U;
         headingHoldStartRequest = 0U;
+#if APP_VIDEO_MISSION_ENABLED
+        VideoMission_Clear();
+#endif
 #endif
         verticalForceMode = -1;
         CommTest_UART_SendText(diveMessage, sizeof(diveMessage) - 1U);
@@ -687,6 +787,9 @@ void StartUartTask(void *argument)
       {
         /* Open-loop surge (may drift). Prefer CRUISE for a straight line. */
         verticalForceMode = 0;
+#if APP_VIDEO_MISSION_ENABLED
+        VideoMission_Clear();
+#endif
         motionMode = (uint8_t)MOTION_MODE_FORWARD;
         motionMissionLatched = 1U;
         cruiseAwaitDepthSettle = 0U;
@@ -698,6 +801,9 @@ void StartUartTask(void *argument)
                (strcmp(command, "BACKWARD") == 0))
       {
         verticalForceMode = 0;
+#if APP_VIDEO_MISSION_ENABLED
+        VideoMission_Clear();
+#endif
         motionMode = (uint8_t)MOTION_MODE_BACKWARD;
         motionMissionLatched = 1U;
         cruiseAwaitDepthSettle = 0U;
@@ -709,6 +815,9 @@ void StartUartTask(void *argument)
       {
         /* Lock yaw after depth settles (if hold on) + keep forward surge. */
         verticalForceMode = 0;
+#if APP_VIDEO_MISSION_ENABLED
+        VideoMission_Clear();
+#endif
         motionMode = (uint8_t)MOTION_MODE_CRUISE;
         motionMissionLatched = 1U;
         cruiseAwaitDepthSettle = 1U;
@@ -720,6 +829,9 @@ void StartUartTask(void *argument)
       {
         /* Same heading lock as CRUISE, surge reversed. */
         verticalForceMode = 0;
+#if APP_VIDEO_MISSION_ENABLED
+        VideoMission_Clear();
+#endif
         motionMode = (uint8_t)MOTION_MODE_CRUISE_BACK;
         motionMissionLatched = 1U;
         cruiseAwaitDepthSettle = 1U;
@@ -728,11 +840,99 @@ void StartUartTask(void *argument)
         CommTest_UART_SendText(cruiseBackMessage,
                                sizeof(cruiseBackMessage) - 1U);
       }
+#if APP_VIDEO_MISSION_ENABLED
+      else if (ParseStartVideoCommand(command, &videoDepthM, &videoTimeS))
+      {
+        /* Dive to depth, latch IMU yaw, cruise out, IMU 180, cruise back. */
+        if ((videoDepthM < 0.0f) ||
+            (videoDepthM > APP_DEPTH_HOLD_MAX_SETPOINT_M) ||
+            (videoTimeS < APP_VIDEO_MIN_LEG_S) ||
+            (videoTimeS > APP_VIDEO_MAX_LEG_S))
+        {
+          CommTest_UART_SendText(videoBadMessage,
+                                 sizeof(videoBadMessage) - 1U);
+        }
+        else
+        {
+          verticalForceMode = 0;
+          videoDepthSetpointMm =
+              (int32_t)(videoDepthM * 1000.0f + 0.5f);
+          videoLegDurationMs =
+              (uint32_t)(videoTimeS * 1000.0f + 0.5f);
+          videoUseHardTurn = 0U;
+          videoHardTurnMs = 0U;
+          videoHardYawPermille =
+              (int16_t)APP_VIDEO_HC_DEFAULT_YAW_PERMILLE;
+          videoPostSettleMs =
+              (uint32_t)(APP_VIDEO_HC_DEFAULT_SETTLE_S * 1000.0f);
+          videoReturnHeadingPending = 0U;
+          videoDepthRequest = 1U;
+          videoPhase = (uint8_t)VIDEO_PHASE_DEPTH_SETTLE;
+          motionMode = (uint8_t)MOTION_MODE_CRUISE;
+          motionMissionLatched = 1U;
+          cruiseAwaitDepthSettle = 1U;
+          yawTurnStartRequest = 0U;
+          headingHoldStartRequest = 1U;
+          CommTest_UART_SendText(videoStartMessage,
+                                 sizeof(videoStartMessage) - 1U);
+        }
+      }
+      else if (ParseVideoHardCodedCommand(command, &videoDepthM, &videoTimeS,
+                                          &videoTurnS, &videoYawSpeed,
+                                          &videoSettleS))
+      {
+        /* Same legs, but timed open-loop yaw + settle before new IMU latch. */
+        if ((videoDepthM < 0.0f) ||
+            (videoDepthM > APP_DEPTH_HOLD_MAX_SETPOINT_M) ||
+            (videoTimeS < APP_VIDEO_MIN_LEG_S) ||
+            (videoTimeS > APP_VIDEO_MAX_LEG_S) ||
+            (videoTurnS < APP_VIDEO_HC_MIN_TURN_S) ||
+            (videoTurnS > APP_VIDEO_HC_MAX_TURN_S) ||
+            (videoSettleS < APP_VIDEO_HC_MIN_SETTLE_S) ||
+            (videoSettleS > APP_VIDEO_HC_MAX_SETTLE_S) ||
+            (videoYawSpeed <
+             (float)(-APP_VIDEO_HC_MAX_YAW_PERMILLE)) ||
+            (videoYawSpeed >
+             (float)APP_VIDEO_HC_MAX_YAW_PERMILLE) ||
+            (videoYawSpeed == 0.0f))
+        {
+          CommTest_UART_SendText(videoBadMessage,
+                                 sizeof(videoBadMessage) - 1U);
+        }
+        else
+        {
+          verticalForceMode = 0;
+          videoDepthSetpointMm =
+              (int32_t)(videoDepthM * 1000.0f + 0.5f);
+          videoLegDurationMs =
+              (uint32_t)(videoTimeS * 1000.0f + 0.5f);
+          videoHardTurnMs =
+              (uint32_t)(videoTurnS * 1000.0f + 0.5f);
+          videoHardYawPermille = (int16_t)videoYawSpeed;
+          videoPostSettleMs =
+              (uint32_t)(videoSettleS * 1000.0f + 0.5f);
+          videoUseHardTurn = 1U;
+          videoReturnHeadingPending = 0U;
+          videoDepthRequest = 1U;
+          videoPhase = (uint8_t)VIDEO_PHASE_DEPTH_SETTLE;
+          motionMode = (uint8_t)MOTION_MODE_CRUISE;
+          motionMissionLatched = 1U;
+          cruiseAwaitDepthSettle = 1U;
+          yawTurnStartRequest = 0U;
+          headingHoldStartRequest = 1U;
+          CommTest_UART_SendText(videoHcStartMessage,
+                                 sizeof(videoHcStartMessage) - 1U);
+        }
+      }
+#endif
       else if ((strcmp(command, "YAWHOLD") == 0) ||
                (strcmp(command, "HEADING") == 0))
       {
         /* No surge: lock current mag yaw so home twist-tests show PID. */
         verticalForceMode = 0;
+#if APP_VIDEO_MISSION_ENABLED
+        VideoMission_Clear();
+#endif
         motionMode = (uint8_t)MOTION_MODE_HEADING_HOLD;
         motionMissionLatched = 1U;
         cruiseAwaitDepthSettle = 0U;
@@ -740,9 +940,38 @@ void StartUartTask(void *argument)
         headingHoldStartRequest = 1U;
         CommTest_UART_SendText(yawHoldMessage, sizeof(yawHoldMessage) - 1U);
       }
+#if APP_PITCH_HOLD_ENABLED
+      else if ((strcmp(command, "PITCHHOLD") == 0) ||
+               (strcmp(command, "PITCH") == 0))
+      {
+        /* No surge/yaw: tip nose by hand and watch front/rear verticals. */
+        verticalForceMode = 0;
+#if APP_VIDEO_MISSION_ENABLED
+        VideoMission_Clear();
+#endif
+        motionMode = (uint8_t)MOTION_MODE_PITCH_HOLD;
+        motionMissionLatched = 1U;
+        cruiseAwaitDepthSettle = 0U;
+        yawTurnStartRequest = 0U;
+        headingHoldStartRequest = 0U;
+        pitchHoldStartRequest = 1U;
+        CommTest_UART_SendText(pitchHoldMessage,
+                               sizeof(pitchHoldMessage) - 1U);
+      }
+      else if ((strcmp(command, "PITCHDIR+") == 0) ||
+               (strcmp(command, "PITCHDIR-") == 0))
+      {
+        livePitchDirection = (command[8] == '+') ? 1 : -1;
+        pitchDirMessage[8] = (uint8_t)command[8];
+        CommTest_UART_SendText(pitchDirMessage, sizeof(pitchDirMessage) - 1U);
+      }
+#endif
       else if (strcmp(command, "YAW180") == 0)
       {
         verticalForceMode = 0;
+#if APP_VIDEO_MISSION_ENABLED
+        VideoMission_Clear();
+#endif
         yawTurnDeltaDeg = 180.0f;
         motionMode = (uint8_t)MOTION_MODE_YAW_TURN;
         motionMissionLatched = 1U;
@@ -754,6 +983,9 @@ void StartUartTask(void *argument)
       else if (ParseTurnCommand(command, "LEFT", &turnDeg))
       {
         verticalForceMode = 0;
+#if APP_VIDEO_MISSION_ENABLED
+        VideoMission_Clear();
+#endif
         yawTurnDeltaDeg = -turnDeg;
         motionMode = (uint8_t)MOTION_MODE_YAW_TURN;
         motionMissionLatched = 1U;
@@ -765,6 +997,9 @@ void StartUartTask(void *argument)
       else if (ParseTurnCommand(command, "RIGHT", &turnDeg))
       {
         verticalForceMode = 0;
+#if APP_VIDEO_MISSION_ENABLED
+        VideoMission_Clear();
+#endif
         yawTurnDeltaDeg = turnDeg;
         motionMode = (uint8_t)MOTION_MODE_YAW_TURN;
         motionMissionLatched = 1U;
@@ -776,6 +1011,9 @@ void StartUartTask(void *argument)
       else if (strcmp(command, "SLEFT") == 0)
       {
         verticalForceMode = 0;
+#if APP_VIDEO_MISSION_ENABLED
+        VideoMission_Clear();
+#endif
         motionMode = (uint8_t)MOTION_MODE_STRAFE_LEFT;
         motionMissionLatched = 1U;
         cruiseAwaitDepthSettle = 0U;
@@ -787,6 +1025,9 @@ void StartUartTask(void *argument)
       else if (strcmp(command, "SRIGHT") == 0)
       {
         verticalForceMode = 0;
+#if APP_VIDEO_MISSION_ENABLED
+        VideoMission_Clear();
+#endif
         motionMode = (uint8_t)MOTION_MODE_STRAFE_RIGHT;
         motionMissionLatched = 1U;
         cruiseAwaitDepthSettle = 0U;
@@ -809,6 +1050,12 @@ void StartUartTask(void *argument)
         cruiseAwaitDepthSettle = 0U;
         yawTurnStartRequest = 0U;
         headingHoldStartRequest = 0U;
+#if APP_PITCH_HOLD_ENABLED
+        pitchHoldStartRequest = 0U;
+#endif
+#if APP_VIDEO_MISSION_ENABLED
+        VideoMission_Clear();
+#endif
         CommTest_UART_SendText(mstopMessage, sizeof(mstopMessage) - 1U);
       }
 #endif
@@ -844,6 +1091,44 @@ void StartUartTask(void *argument)
                                  pidTuneRequest.kd);
         }
       }
+#if APP_PITCH_HOLD_ENABLED
+      else if (ParsePitchPidCommand(command, &yawPidHasValues, &pidTuneRequest))
+      {
+        static const uint8_t pitchPidBadMessage[] = "PITCHPID BAD\r\n";
+        static const uint8_t pitchPidBusyMessage[] = "PITCHPID BUSY\r\n";
+
+        if (!yawPidHasValues)
+        {
+          SendPitchPidGainsMessage(livePitchPidKp, livePitchPidKi,
+                                   livePitchPidKd);
+        }
+        else if ((pidTuneRequest.kp < 0.0f) ||
+                 (pidTuneRequest.ki < 0.0f) ||
+                 (pidTuneRequest.kd < 0.0f) ||
+                 (pidTuneRequest.kp > DEPTH_PID_GAIN_MAX) ||
+                 (pidTuneRequest.ki > DEPTH_PID_GAIN_MAX) ||
+                 (pidTuneRequest.kd > DEPTH_PID_GAIN_MAX))
+        {
+          CommTest_UART_SendText(pitchPidBadMessage,
+                                 sizeof(pitchPidBadMessage) - 1U);
+        }
+        else if ((pitchPidTuneQueueHandle == NULL) ||
+                 (xQueueOverwrite(pitchPidTuneQueueHandle,
+                                  &pidTuneRequest) != pdPASS))
+        {
+          CommTest_UART_SendText(pitchPidBusyMessage,
+                                 sizeof(pitchPidBusyMessage) - 1U);
+        }
+        else
+        {
+          livePitchPidKp = pidTuneRequest.kp;
+          livePitchPidKi = pidTuneRequest.ki;
+          livePitchPidKd = pidTuneRequest.kd;
+          SendPitchPidGainsMessage(pidTuneRequest.kp, pidTuneRequest.ki,
+                                   pidTuneRequest.kd);
+        }
+      }
+#endif
       else if (commandIndex > 0U)
       {
         CommTest_UART_SendText(errorMessage, sizeof(errorMessage) - 1U);
@@ -880,6 +1165,132 @@ static void CommTest_UART_SendText(const uint8_t *data, uint16_t length)
     (void)xSemaphoreGive(commUartTxMutexHandle);
   }
 }
+
+#if APP_VIDEO_MISSION_ENABLED
+static void VideoMission_Clear(void)
+{
+  videoPhase = (uint8_t)VIDEO_PHASE_IDLE;
+  videoDepthRequest = 0U;
+  videoLegDurationMs = 0U;
+  videoUseHardTurn = 0U;
+  videoHardTurnMs = 0U;
+  videoHardYawPermille = (int16_t)APP_VIDEO_HC_DEFAULT_YAW_PERMILLE;
+  videoPostSettleMs =
+      (uint32_t)(APP_VIDEO_HC_DEFAULT_SETTLE_S * 1000.0f);
+  videoReturnHeadingPending = 0U;
+}
+
+/* STARTVIDEO <depth_m> <time_s> — both tokens required. */
+static bool ParseStartVideoCommand(const char *command, float *depth_m,
+                                   float *time_s)
+{
+  static const char kName[] = "STARTVIDEO";
+  size_t nameLength = sizeof(kName) - 1U;
+  const char *end = NULL;
+  float depth = 0.0f;
+  float seconds = 0.0f;
+
+  if ((command == NULL) || (depth_m == NULL) || (time_s == NULL))
+  {
+    return false;
+  }
+
+  if (strncmp(command, kName, nameLength) != 0)
+  {
+    return false;
+  }
+
+  if (command[nameLength] != ' ')
+  {
+    return false;
+  }
+
+  if (!ParseFloatToken(&command[nameLength], &depth, &end) || (end == NULL))
+  {
+    return false;
+  }
+
+  if (!ParseFloatToken(end, &seconds, &end))
+  {
+    return false;
+  }
+
+  *depth_m = depth;
+  *time_s = seconds;
+  return true;
+}
+
+/* VIDEOHC <depth_m> <leg_s> <turn_s> [yaw_permille] [settle_s] */
+static bool ParseVideoHardCodedCommand(const char *command, float *depth_m,
+                                       float *leg_s, float *turn_s,
+                                       float *yaw_permille, float *settle_s)
+{
+  static const char kName[] = "VIDEOHC";
+  size_t nameLength = sizeof(kName) - 1U;
+  const char *end = NULL;
+  float depth = 0.0f;
+  float leg = 0.0f;
+  float turn = 0.0f;
+  float yawSpeed = (float)APP_VIDEO_HC_DEFAULT_YAW_PERMILLE;
+  float settle = APP_VIDEO_HC_DEFAULT_SETTLE_S;
+
+  if ((command == NULL) || (depth_m == NULL) || (leg_s == NULL) ||
+      (turn_s == NULL) || (yaw_permille == NULL) || (settle_s == NULL))
+  {
+    return false;
+  }
+
+  if (strncmp(command, kName, nameLength) != 0)
+  {
+    return false;
+  }
+
+  if (command[nameLength] != ' ')
+  {
+    return false;
+  }
+
+  if (!ParseFloatToken(&command[nameLength], &depth, &end) || (end == NULL))
+  {
+    return false;
+  }
+
+  if (!ParseFloatToken(end, &leg, &end) || (end == NULL))
+  {
+    return false;
+  }
+
+  if (!ParseFloatToken(end, &turn, &end))
+  {
+    return false;
+  }
+
+  /* Optional yaw speed and settle time. */
+  if ((end != NULL) && (*end != '\0'))
+  {
+    const char *afterYaw = NULL;
+    if (!ParseFloatToken(end, &yawSpeed, &afterYaw))
+    {
+      return false;
+    }
+    end = afterYaw;
+    if ((end != NULL) && (*end != '\0'))
+    {
+      if (!ParseFloatToken(end, &settle, &end))
+      {
+        return false;
+      }
+    }
+  }
+
+  *depth_m = depth;
+  *leg_s = leg;
+  *turn_s = turn;
+  *yaw_permille = yawSpeed;
+  *settle_s = settle;
+  return true;
+}
+#endif
 
 /* Matches "NAME" or "NAME <degrees>"; deg_out keeps default when omitted. */
 static bool ParseTurnCommand(const char *command, const char *name,
@@ -1155,6 +1566,94 @@ static void SendYawPidGainsMessage(float kp, float ki, float kd)
   }
 }
 
+#if APP_PITCH_HOLD_ENABLED
+static bool ParsePitchPidCommand(const char *command,
+                                 bool *has_values,
+                                 PidTuneRequest_t *values)
+{
+  const char *cursor;
+  float kp;
+  float ki;
+  float kd;
+
+  if ((command == NULL) || (has_values == NULL) || (values == NULL))
+  {
+    return false;
+  }
+
+  if (strncmp(command, "PITCHPID", 8) != 0)
+  {
+    return false;
+  }
+
+  cursor = &command[8];
+  while (*cursor == ' ')
+  {
+    cursor++;
+  }
+
+  if (*cursor == '\0')
+  {
+    *has_values = false;
+    return true;
+  }
+
+  if (!ParseFloatToken(cursor, &kp, &cursor) ||
+      !ParseFloatToken(cursor, &ki, &cursor) ||
+      !ParseFloatToken(cursor, &kd, &cursor))
+  {
+    return false;
+  }
+
+  while ((*cursor == ' ') || (*cursor == '\t'))
+  {
+    cursor++;
+  }
+  if (*cursor != '\0')
+  {
+    return false;
+  }
+
+  values->kp = kp;
+  values->ki = ki;
+  values->kd = kd;
+  *has_values = true;
+  return true;
+}
+
+static void SendPitchPidGainsMessage(float kp, float ki, float kd)
+{
+  char message[64];
+  int written;
+  int kp_x100 = (int)((kp * 100.0f) + ((kp >= 0.0f) ? 0.5f : -0.5f));
+  int ki_x100 = (int)((ki * 100.0f) + ((ki >= 0.0f) ? 0.5f : -0.5f));
+  int kd_x100 = (int)((kd * 100.0f) + ((kd >= 0.0f) ? 0.5f : -0.5f));
+
+  if (kp_x100 < 0)
+  {
+    kp_x100 = -kp_x100;
+  }
+  if (ki_x100 < 0)
+  {
+    ki_x100 = -ki_x100;
+  }
+  if (kd_x100 < 0)
+  {
+    kd_x100 = -kd_x100;
+  }
+
+  written = snprintf(message, sizeof(message),
+                     "PITCHPID %d.%02d %d.%02d %d.%02d\r\n",
+                     kp_x100 / 100, kp_x100 % 100,
+                     ki_x100 / 100, ki_x100 % 100,
+                     kd_x100 / 100, kd_x100 % 100);
+  if (written > 0)
+  {
+    CommTest_UART_SendText((const uint8_t *)message, (uint16_t)written);
+  }
+}
+#endif
+
 static void PublishMotorSnapshot(const MotorOutputs_t *outputs)
 {
   motorPwmSnapshot[0] = outputs->vertical_fl;
@@ -1206,6 +1705,56 @@ static void PublishYawDebug(float target_deg,
   yawDbgMeasuredCdeg = (int16_t)(measured_deg * 100.0f);
   yawDbgErrorCdeg = (int16_t)(error_deg * 100.0f);
   yawDbgCmdPermille = yaw_permille;
+}
+
+static void PublishDepthDebug(float setpoint_m,
+                              float measured_m,
+                              int16_t heave_permille,
+                              uint8_t active)
+{
+  depthDbgActive = active;
+  depthDbgSetMm = (int32_t)(setpoint_m * 1000.0f);
+  depthDbgMeasMm = (int32_t)(measured_m * 1000.0f);
+  depthDbgErrMm = depthDbgSetMm - depthDbgMeasMm;
+  depthDbgHeavePermille = heave_permille;
+}
+
+/* Millimetres + heave: "DEPTHDBG s=500 m=480 e=20 h=-400 a=1\r\n" */
+static size_t BuildDepthDbgLine(char *buffer)
+{
+  size_t index = 0U;
+
+  buffer[index++] = 'D';
+  buffer[index++] = 'E';
+  buffer[index++] = 'P';
+  buffer[index++] = 'T';
+  buffer[index++] = 'H';
+  buffer[index++] = 'D';
+  buffer[index++] = 'B';
+  buffer[index++] = 'G';
+  buffer[index++] = ' ';
+  buffer[index++] = 's';
+  buffer[index++] = '=';
+  index = AppendSigned(buffer, index, depthDbgSetMm);
+  buffer[index++] = ' ';
+  buffer[index++] = 'm';
+  buffer[index++] = '=';
+  index = AppendSigned(buffer, index, depthDbgMeasMm);
+  buffer[index++] = ' ';
+  buffer[index++] = 'e';
+  buffer[index++] = '=';
+  index = AppendSigned(buffer, index, depthDbgErrMm);
+  buffer[index++] = ' ';
+  buffer[index++] = 'h';
+  buffer[index++] = '=';
+  index = AppendSigned(buffer, index, (int32_t)depthDbgHeavePermille);
+  buffer[index++] = ' ';
+  buffer[index++] = 'a';
+  buffer[index++] = '=';
+  buffer[index++] = (depthDbgActive != 0U) ? '1' : '0';
+  buffer[index++] = '\r';
+  buffer[index++] = '\n';
+  return index;
 }
 
 /* Centidegrees: "YAWDBG t=19000 y=18520 e=480 u=-120 d=L m=8 a=1\r\n" */
@@ -1357,6 +1906,7 @@ static void StartTelemetryTask(void *argument)
 {
   char motorLine[64];
   char yawDbgLine[220];
+  char depthDbgLine[96];
   uint8_t motorLineDivider = 0U;
   TelemetrySnapshot_t telemetry = {
     .uptime_ms = 0U,
@@ -1485,6 +2035,22 @@ static void StartTelemetryTask(void *argument)
           }
         }
       }
+
+      if (depthDbgActive != 0U)
+      {
+        size_t depthDbgLength = BuildDepthDbgLine(depthDbgLine);
+
+        (void)xSemaphoreTake(commUartTxDoneSemaphoreHandle, 0U);
+        if (HAL_UART_Transmit_IT(&COMM_UART_HANDLE, (uint8_t *)depthDbgLine,
+                                 (uint16_t)depthDbgLength) == HAL_OK)
+        {
+          if (xSemaphoreTake(commUartTxDoneSemaphoreHandle,
+                             pdMS_TO_TICKS(COMM_UART_TX_TIMEOUT_MS)) != pdTRUE)
+          {
+            (void)HAL_UART_AbortTransmit(&COMM_UART_HANDLE);
+          }
+        }
+      }
     }
     (void)motorLineDivider;
 
@@ -1537,11 +2103,40 @@ static void StartControlSafetyTask(void *argument)
     .pwm_limit_us = APP_YAW_HOLD_PWM_LIMIT_US,
     .yaw_direction = APP_YAW_HOLD_DIRECTION
   };
+#if APP_PITCH_HOLD_ENABLED
+  PitchController_t pitchController;
+  const PitchControllerConfig_t pitchControllerConfig = {
+    .kp = APP_PITCH_HOLD_KP,
+    .ki = APP_PITCH_HOLD_KI,
+    .kd = APP_PITCH_HOLD_KD,
+    .ke = APP_PITCH_HOLD_KE,
+    .ku = APP_PITCH_HOLD_KU,
+    .sat = APP_PITCH_HOLD_SAT,
+    .kn = APP_PITCH_HOLD_KN,
+    .sample_time_s = APP_PITCH_HOLD_SAMPLE_TIME_S,
+    .deadband_deg = APP_PITCH_HOLD_DEADBAND_DEG,
+    .pwm_boost_us = APP_PITCH_HOLD_PWM_BOOST_US,
+    .pwm_limit_us = APP_PITCH_HOLD_PWM_LIMIT_US,
+    .pitch_direction = APP_PITCH_HOLD_DIRECTION
+  };
+#endif
   uint32_t nowMs;
   uint32_t lastDepthSampleMs = 0U;
   uint32_t lastYawUpdateMs = 0U;
+#if APP_PITCH_HOLD_ENABLED
+  uint32_t lastPitchUpdateMs = 0U;
+  float pitchUpdatePeriodS;
+  int16_t motionPitchPermille = 0;
+#endif
   uint32_t yawTurnStartMs = 0U;
   uint32_t cruiseDepthSettleStartMs = 0U;
+#if APP_VIDEO_MISSION_ENABLED
+  uint32_t videoLegStartMs = 0U;
+  /* Average yaw over settle (sin/cos) so RETURN latches the NEW heading. */
+  float videoSettleYawSinSum = 0.0f;
+  float videoSettleYawCosSum = 0.0f;
+  uint32_t videoSettleYawSamples = 0U;
+#endif
   float depthUpdatePeriodS;
   float yawUpdatePeriodS;
   int16_t depthHeavePermille = 0;
@@ -1571,7 +2166,11 @@ static void StartControlSafetyTask(void *argument)
   if ((PidController_RunSelfTest() != 0U) ||
       (DepthController_RunSelfTest() != 0U) ||
       (!DepthController_Init(&depthController, &depthControllerConfig)) ||
-      (!YawController_Init(&yawController, &yawControllerConfig)))
+      (!YawController_Init(&yawController, &yawControllerConfig))
+#if APP_PITCH_HOLD_ENABLED
+      || (!PitchController_Init(&pitchController, &pitchControllerConfig))
+#endif
+     )
   {
     Error_Handler();
   }
@@ -1582,6 +2181,11 @@ static void StartControlSafetyTask(void *argument)
   liveYawPidKp = yawControllerConfig.kp;
   liveYawPidKi = yawControllerConfig.ki;
   liveYawPidKd = yawControllerConfig.kd;
+#if APP_PITCH_HOLD_ENABLED
+  livePitchPidKp = pitchControllerConfig.kp;
+  livePitchPidKi = pitchControllerConfig.ki;
+  livePitchPidKd = pitchControllerConfig.kd;
+#endif
 
 #if APP_MOTOR_OUTPUTS_ENABLED || APP_MOTOR_NEUTRAL_TEST
   /* ESCs see neutral only during their startup/arming interval. */
@@ -1629,6 +2233,22 @@ static void StartControlSafetyTask(void *argument)
       }
     }
 
+#if APP_PITCH_HOLD_ENABLED
+    if ((pitchPidTuneQueueHandle != NULL) &&
+        (xQueueReceive(pitchPidTuneQueueHandle, &pidTuneRequest, 0U) == pdPASS))
+    {
+      if (PitchController_SetPidGains(&pitchController,
+                                      pidTuneRequest.kp,
+                                      pidTuneRequest.ki,
+                                      pidTuneRequest.kd))
+      {
+        livePitchPidKp = pidTuneRequest.kp;
+        livePitchPidKi = pidTuneRequest.ki;
+        livePitchPidKd = pidTuneRequest.kd;
+      }
+    }
+#endif
+
     if (CommInterface_UpdateCommandSafety(nowMs,
                                            COMMAND_LINK_TIMEOUT_MS,
                                            pdMS_TO_TICKS(10U)) &&
@@ -1651,8 +2271,22 @@ static void StartControlSafetyTask(void *argument)
         cruiseAwaitDepthSettle = 0U;
         yawTurnStartRequest = 0U;
         headingHoldStartRequest = 0U;
+#if APP_VIDEO_MISSION_ENABLED
+        VideoMission_Clear();
+        videoLegStartMs = 0U;
+#endif
 #endif
       }
+
+#if APP_VIDEO_MISSION_ENABLED
+      /* STARTVIDEO latches its own depth target even before binary hold sync. */
+      if (videoDepthRequest != 0U)
+      {
+        depthMissionLatched = true;
+        latchedDepthSetpointMm = videoDepthSetpointMm;
+        videoDepthRequest = 0U;
+      }
+#endif
 
       if (commandSafe)
       {
@@ -1665,6 +2299,19 @@ static void StartControlSafetyTask(void *argument)
           depthMissionLatched = true;
           latchedDepthSetpointMm = activeCommand.depth_setpoint_mm;
         }
+#if APP_VIDEO_MISSION_ENABLED
+        else if (((activeCommand.control_flags &
+                   COMM_COMMAND_ARM_REQUEST) != 0U) &&
+                 (videoPhase != (uint8_t)VIDEO_PHASE_IDLE))
+        {
+          /* Keep depth hold alive for the whole video mission. */
+          depthMissionLatched = true;
+          activeCommand.control_flags =
+              (uint16_t)(activeCommand.control_flags |
+                         COMM_COMMAND_DEPTH_HOLD_ENABLE);
+          activeCommand.depth_setpoint_mm = latchedDepthSetpointMm;
+        }
+#endif
         else
         {
           /* disarm / hold off from the laptop clears the underwater mission. */
@@ -1676,6 +2323,10 @@ static void StartControlSafetyTask(void *argument)
             motionMissionLatched = 0U;
             motionMode = (uint8_t)MOTION_MODE_OFF;
             cruiseAwaitDepthSettle = 0U;
+#if APP_VIDEO_MISSION_ENABLED
+            VideoMission_Clear();
+            videoLegStartMs = 0U;
+#endif
           }
 #endif
         }
@@ -1715,6 +2366,7 @@ static void StartControlSafetyTask(void *argument)
       activeCommand.sway_permille = 0;
       activeCommand.yaw_permille = 0;
 #endif
+      activeCommand.pitch_permille = 0;
 
       /* Open-loop rise/dive test overrides closed-loop depth hold. */
       if (verticalForceMode != 0)
@@ -1735,6 +2387,10 @@ static void StartControlSafetyTask(void *argument)
         headingHoldStartRequest = 0U;
         YawController_Cancel(&yawController);
         motionYawPermille = 0;
+#if APP_VIDEO_MISSION_ENABLED
+        VideoMission_Clear();
+        videoLegStartMs = 0U;
+#endif
 #endif
       }
 
@@ -1783,6 +2439,11 @@ static void StartControlSafetyTask(void *argument)
           {
             activeCommand.heave_permille = depthHeavePermille;
             depthHoldActive = true;
+            PublishDepthDebug(
+                (float)activeCommand.depth_setpoint_mm / 1000.0f,
+                (float)telemetry.depth_mm / 1000.0f,
+                depthHeavePermille,
+                1U);
           }
         }
         else
@@ -1790,6 +2451,11 @@ static void StartControlSafetyTask(void *argument)
           /* Stale depth: keep last heave, do NOT kill the whole mission. */
           activeCommand.heave_permille = depthHeavePermille;
           depthHoldActive = (depthHeavePermille != 0) || depthMissionLatched;
+          PublishDepthDebug(
+              (float)activeCommand.depth_setpoint_mm / 1000.0f,
+              (float)depthDbgMeasMm / 1000.0f,
+              depthHeavePermille,
+              depthHoldActive ? 1U : 0U);
         }
 #else
         /* Depth hold compiled out — ignore quietly. */
@@ -1802,6 +2468,7 @@ static void StartControlSafetyTask(void *argument)
         depthHeavePermille = 0;
         /* Until depth-hold is armed from the laptop, keep heave neutral too. */
         activeCommand.heave_permille = 0;
+        PublishDepthDebug(0.0f, 0.0f, 0, 0U);
       }
 
 #if APP_MOTION_MODES_ENABLED
@@ -1850,6 +2517,41 @@ static void StartControlSafetyTask(void *argument)
           /* Open-loop: no heading target — log measured only (target stays 0). */
           PublishYawDebug(0.0f, yawDegLog, 0.0f, 0, 1U);
         }
+        else if (motionMode == (uint8_t)MOTION_MODE_OPEN_YAW)
+        {
+          /* Timed spin for video hardcoded turn / post-turn settle (yaw=0). */
+          float yawDegLog = 0.0f;
+          int16_t openYawCmd = 0;
+
+          YawController_Cancel(&yawController);
+          activeCommand.surge_permille = 0;
+          activeCommand.sway_permille = 0;
+#if APP_VIDEO_MISSION_ENABLED
+          if (videoPhase == (uint8_t)VIDEO_PHASE_HARD_TURN)
+          {
+            openYawCmd = videoHardYawPermille;
+          }
+#endif
+          motionYawPermille = openYawCmd;
+          activeCommand.yaw_permille = openYawCmd;
+          if (CommInterface_GetTelemetry(&telemetry, pdMS_TO_TICKS(10U)) &&
+              ((telemetry.status_flags & COMM_STATUS_YAW_VALID) != 0U))
+          {
+            yawDegLog = (float)telemetry.yaw_cdeg / 100.0f;
+#if APP_VIDEO_MISSION_ENABLED
+            /* Collect heading samples while quiet so RETURN does not reuse
+             * the outbound target or a single noisy mag reading. */
+            if (videoPhase == (uint8_t)VIDEO_PHASE_POST_TURN_SETTLE)
+            {
+              const float yawRad = yawDegLog * 0.01745329252f;
+              videoSettleYawSinSum += sinf(yawRad);
+              videoSettleYawCosSum += cosf(yawRad);
+              videoSettleYawSamples++;
+            }
+#endif
+          }
+          PublishYawDebug(0.0f, yawDegLog, 0.0f, openYawCmd, 1U);
+        }
         else if ((motionMode == (uint8_t)MOTION_MODE_CRUISE) ||
                  (motionMode == (uint8_t)MOTION_MODE_CRUISE_BACK) ||
                  (motionMode == (uint8_t)MOTION_MODE_STRAFE_LEFT) ||
@@ -1887,27 +2589,37 @@ static void StartControlSafetyTask(void *argument)
                 depthErrM = -depthErrM;
               }
 
-              if (depthErrM <= APP_CRUISE_DEPTH_SETTLE_BAND_M)
               {
-                if (cruiseDepthSettleStartMs == 0U)
+                float settleBandM = APP_CRUISE_DEPTH_SETTLE_BAND_M;
+                uint32_t settleHoldMs = APP_CRUISE_DEPTH_SETTLE_MS;
+#if APP_VIDEO_MISSION_ENABLED
+                if (videoPhase == (uint8_t)VIDEO_PHASE_DEPTH_SETTLE)
                 {
-                  cruiseDepthSettleStartMs = nowMs;
+                  settleBandM = APP_VIDEO_DEPTH_SETTLE_BAND_M;
+                  settleHoldMs = APP_VIDEO_DEPTH_SETTLE_MS;
                 }
-                if ((nowMs - cruiseDepthSettleStartMs) >=
-                    APP_CRUISE_DEPTH_SETTLE_MS)
+#endif
+                if (depthErrM <= settleBandM)
                 {
-                  cruiseReady = true;
-                  cruiseAwaitDepthSettle = 0U;
+                  if (cruiseDepthSettleStartMs == 0U)
+                  {
+                    cruiseDepthSettleStartMs = nowMs;
+                  }
+                  if ((nowMs - cruiseDepthSettleStartMs) >= settleHoldMs)
+                  {
+                    cruiseReady = true;
+                    cruiseAwaitDepthSettle = 0U;
+                    cruiseDepthSettleStartMs = 0U;
+                    /* Relatch heading now that we are near target depth. */
+                    headingHoldStartRequest = 1U;
+                    YawController_Cancel(&yawController);
+                    lastYawUpdateMs = 0U;
+                  }
+                }
+                else
+                {
                   cruiseDepthSettleStartMs = 0U;
-                  /* Relatch heading now that we are at target depth. */
-                  headingHoldStartRequest = 1U;
-                  YawController_Cancel(&yawController);
-                  lastYawUpdateMs = 0U;
                 }
-              }
-              else
-              {
-                cruiseDepthSettleStartMs = 0U;
               }
             }
             else
@@ -1926,8 +2638,25 @@ static void StartControlSafetyTask(void *argument)
 
           if (motionMode == (uint8_t)MOTION_MODE_CRUISE)
           {
-            activeCommand.surge_permille =
-                cruiseReady ? (int16_t)APP_MOTION_SURGE_PERMILLE : 0;
+            {
+              int16_t surgeCmd = (int16_t)APP_MOTION_SURGE_PERMILLE;
+#if APP_VIDEO_MISSION_ENABLED
+              if ((videoPhase == (uint8_t)VIDEO_PHASE_OUTBOUND) ||
+                  (videoPhase == (uint8_t)VIDEO_PHASE_RETURN))
+              {
+                surgeCmd = (int16_t)APP_VIDEO_SURGE_PERMILLE;
+              }
+#endif
+              activeCommand.surge_permille = cruiseReady ? surgeCmd : 0;
+            }
+#if APP_VIDEO_MISSION_ENABLED
+            /* After a video turn: wait until NEW heading is latched. */
+            if ((videoReturnHeadingPending != 0U) &&
+                (videoPhase == (uint8_t)VIDEO_PHASE_RETURN))
+            {
+              activeCommand.surge_permille = 0;
+            }
+#endif
           }
           else if (motionMode == (uint8_t)MOTION_MODE_CRUISE_BACK)
           {
@@ -1962,12 +2691,29 @@ static void StartControlSafetyTask(void *argument)
 
             if (headingHoldStartRequest != 0U)
             {
+              float latchYawDeg = yawDeg;
+#if APP_VIDEO_MISSION_ENABLED
+              /* Prefer settle-window average so RETURN is not the outbound target. */
+              if ((videoReturnHeadingPending != 0U) &&
+                  (videoSettleYawSamples > 0U))
+              {
+                latchYawDeg = YawController_Wrap180(
+                    atan2f(videoSettleYawSinSum, videoSettleYawCosSum) *
+                    57.2957795f);
+              }
+#endif
               (void)YawController_SetDirection(&yawController,
                                                liveYawDirection);
-              if (YawController_StartHold(&yawController, yawDeg))
+              if (YawController_StartHold(&yawController, latchYawDeg))
               {
                 headingHoldStartRequest = 0U;
                 lastYawUpdateMs = nowMs;
+#if APP_VIDEO_MISSION_ENABLED
+                videoReturnHeadingPending = 0U;
+                videoSettleYawSinSum = 0.0f;
+                videoSettleYawCosSum = 0.0f;
+                videoSettleYawSamples = 0U;
+#endif
               }
             }
 
@@ -2068,6 +2814,10 @@ static void StartControlSafetyTask(void *argument)
               else
               {
                 motionMode = (uint8_t)MOTION_MODE_OFF;
+#if APP_VIDEO_MISSION_ENABLED
+                VideoMission_Clear();
+                videoLegStartMs = 0U;
+#endif
               }
             }
 
@@ -2095,16 +2845,70 @@ static void StartControlSafetyTask(void *argument)
               controlFault = true;
               motionMode = (uint8_t)MOTION_MODE_OFF;
               motionYawPermille = 0;
+#if APP_VIDEO_MISSION_ENABLED
+              VideoMission_Clear();
+              videoLegStartMs = 0U;
+#endif
             }
             else
             {
               lastYawUpdateMs = nowMs;
+#if APP_VIDEO_MISSION_ENABLED
+              /* Soften only the STARTVIDEO IMU 180 (leave left/right normal). */
+              if (videoPhase == (uint8_t)VIDEO_PHASE_TURN180)
+              {
+                if (motionYawPermille >
+                    (int16_t)APP_VIDEO_TURN_YAW_CMD_LIMIT_PERMILLE)
+                {
+                  motionYawPermille =
+                      (int16_t)APP_VIDEO_TURN_YAW_CMD_LIMIT_PERMILLE;
+                }
+                else if (motionYawPermille <
+                         (int16_t)(-APP_VIDEO_TURN_YAW_CMD_LIMIT_PERMILLE))
+                {
+                  motionYawPermille =
+                      (int16_t)(-APP_VIDEO_TURN_YAW_CMD_LIMIT_PERMILLE);
+                }
+              }
+#endif
               activeCommand.yaw_permille = motionYawPermille;
               if (yawTurnComplete)
               {
-                motionMode = (uint8_t)MOTION_MODE_OFF;
-                activeCommand.yaw_permille = 0;
-                CommTest_UART_SendText((const uint8_t *)"YAW DONE\r\n", 10U);
+#if APP_VIDEO_MISSION_ENABLED
+                if (videoPhase == (uint8_t)VIDEO_PHASE_TURN180)
+                {
+                  /* After 180: cruise back on the NEW heading (re-latch). */
+                  videoPhase = (uint8_t)VIDEO_PHASE_RETURN;
+                  motionMode = (uint8_t)MOTION_MODE_CRUISE;
+                  cruiseAwaitDepthSettle = 0U;
+                  yawTurnStartRequest = 0U;
+                  headingHoldStartRequest = 1U;
+                  videoReturnHeadingPending = 1U;
+                  videoSettleYawSinSum = 0.0f;
+                  videoSettleYawCosSum = 0.0f;
+                  videoSettleYawSamples = 0U;
+                  YawController_Cancel(&yawController);
+                  (void)YawController_SetDirection(&yawController,
+                                                   liveYawDirection);
+                  if (YawController_StartHold(&yawController, yawDeg))
+                  {
+                    headingHoldStartRequest = 0U;
+                    videoReturnHeadingPending = 0U;
+                    lastYawUpdateMs = nowMs;
+                  }
+                  videoLegStartMs = nowMs;
+                  activeCommand.yaw_permille = 0;
+                  CommTest_UART_SendText((const uint8_t *)"VIDEO RETURN\r\n",
+                                         14U);
+                }
+                else
+#endif
+                {
+                  motionMode = (uint8_t)MOTION_MODE_OFF;
+                  activeCommand.yaw_permille = 0;
+                  CommTest_UART_SendText((const uint8_t *)"YAW DONE\r\n",
+                                         10U);
+                }
               }
               else if (yawController.active &&
                        ((nowMs - yawTurnStartMs) >
@@ -2115,6 +2919,10 @@ static void StartControlSafetyTask(void *argument)
                 YawController_Cancel(&yawController);
                 motionYawPermille = 0;
                 activeCommand.yaw_permille = 0;
+#if APP_VIDEO_MISSION_ENABLED
+                VideoMission_Clear();
+                videoLegStartMs = 0U;
+#endif
                 CommTest_UART_SendText((const uint8_t *)"YAW TIMEOUT\r\n",
                                        13U);
               }
@@ -2126,13 +2934,281 @@ static void StartControlSafetyTask(void *argument)
             activeCommand.yaw_permille = 0;
           }
         }
+
+#if APP_VIDEO_MISSION_ENABLED
+        /* Sequencer runs after cruise/turn update so settle flags are fresh. */
+        if (videoPhase == (uint8_t)VIDEO_PHASE_DEPTH_SETTLE)
+        {
+          if ((motionMode == (uint8_t)MOTION_MODE_CRUISE) &&
+              (cruiseAwaitDepthSettle == 0U))
+          {
+            videoPhase = (uint8_t)VIDEO_PHASE_OUTBOUND;
+            videoLegStartMs = nowMs;
+            CommTest_UART_SendText((const uint8_t *)"VIDEO OUT\r\n", 11U);
+          }
+        }
+        else if (videoPhase == (uint8_t)VIDEO_PHASE_OUTBOUND)
+        {
+          if ((videoLegDurationMs > 0U) &&
+              ((nowMs - videoLegStartMs) >= videoLegDurationMs))
+          {
+            if (videoUseHardTurn != 0U)
+            {
+              /* Timed open-loop yaw — does NOT use IMU to decide 180°. */
+              videoPhase = (uint8_t)VIDEO_PHASE_HARD_TURN;
+              motionMode = (uint8_t)MOTION_MODE_OPEN_YAW;
+              yawTurnStartRequest = 0U;
+              headingHoldStartRequest = 0U;
+              cruiseAwaitDepthSettle = 0U;
+              activeCommand.surge_permille = 0;
+              activeCommand.yaw_permille = videoHardYawPermille;
+              YawController_Cancel(&yawController);
+              lastYawUpdateMs = 0U;
+              videoLegStartMs = nowMs;
+              CommTest_UART_SendText((const uint8_t *)"VIDEO HTURN\r\n",
+                                     13U);
+            }
+            else
+            {
+              videoPhase = (uint8_t)VIDEO_PHASE_TURN180;
+              motionMode = (uint8_t)MOTION_MODE_YAW_TURN;
+              /* Force RIGHT/CW for video: keep |delta| <= 179 so shortest-path
+               * wrap cannot flip to CCW (180+extra used to become -175°). */
+              {
+                float videoTurnDeg = 170.0f + APP_VIDEO_TURN_EXTRA_DEG;
+                if (videoTurnDeg > 179.0f)
+                {
+                  videoTurnDeg = 179.0f;
+                }
+                else if (videoTurnDeg < 1.0f)
+                {
+                  videoTurnDeg = 1.0f;
+                }
+#if (APP_VIDEO_TURN_SIGN < 0)
+                yawTurnDeltaDeg = -videoTurnDeg;
+#else
+                yawTurnDeltaDeg = videoTurnDeg;
+#endif
+              }
+              yawTurnStartRequest = 1U;
+              headingHoldStartRequest = 0U;
+              cruiseAwaitDepthSettle = 0U;
+              activeCommand.surge_permille = 0;
+              activeCommand.yaw_permille = 0;
+              YawController_Cancel(&yawController);
+              lastYawUpdateMs = 0U;
+              CommTest_UART_SendText((const uint8_t *)"VIDEO TURN\r\n",
+                                     12U);
+            }
+          }
+        }
+        else if (videoPhase == (uint8_t)VIDEO_PHASE_HARD_TURN)
+        {
+          if ((videoHardTurnMs > 0U) &&
+              ((nowMs - videoLegStartMs) >= videoHardTurnMs))
+          {
+            /* Quiet pause so mag/IMU settle before latching return heading. */
+            videoPhase = (uint8_t)VIDEO_PHASE_POST_TURN_SETTLE;
+            motionMode = (uint8_t)MOTION_MODE_OPEN_YAW;
+            activeCommand.surge_permille = 0;
+            activeCommand.yaw_permille = 0;
+            motionYawPermille = 0;
+            YawController_Cancel(&yawController);
+            headingHoldStartRequest = 0U;
+            videoSettleYawSinSum = 0.0f;
+            videoSettleYawCosSum = 0.0f;
+            videoSettleYawSamples = 0U;
+            videoLegStartMs = nowMs;
+            CommTest_UART_SendText((const uint8_t *)"VIDEO SETTLE\r\n",
+                                   14U);
+          }
+        }
+        else if (videoPhase == (uint8_t)VIDEO_PHASE_POST_TURN_SETTLE)
+        {
+          if ((videoPostSettleMs > 0U) &&
+              ((nowMs - videoLegStartMs) >= videoPostSettleMs))
+          {
+            float latchYawDeg = 0.0f;
+            bool haveLatchYaw = false;
+
+            /* NEW IMU target from settle average (not the outbound target). */
+            if (videoSettleYawSamples > 0U)
+            {
+              latchYawDeg = YawController_Wrap180(
+                  atan2f(videoSettleYawSinSum, videoSettleYawCosSum) *
+                  57.2957795f);
+              haveLatchYaw = true;
+            }
+            else if (CommInterface_GetTelemetry(&telemetry,
+                                                pdMS_TO_TICKS(10U)) &&
+                     ((telemetry.status_flags & COMM_STATUS_YAW_VALID) != 0U))
+            {
+              latchYawDeg = (float)telemetry.yaw_cdeg / 100.0f;
+              haveLatchYaw = true;
+            }
+
+            videoPhase = (uint8_t)VIDEO_PHASE_RETURN;
+            motionMode = (uint8_t)MOTION_MODE_CRUISE;
+            cruiseAwaitDepthSettle = 0U;
+            yawTurnStartRequest = 0U;
+            headingHoldStartRequest = 1U;
+            videoReturnHeadingPending = 1U;
+            YawController_Cancel(&yawController);
+            if (haveLatchYaw)
+            {
+              (void)YawController_SetDirection(&yawController,
+                                               liveYawDirection);
+              if (YawController_StartHold(&yawController, latchYawDeg))
+              {
+                headingHoldStartRequest = 0U;
+                videoReturnHeadingPending = 0U;
+                lastYawUpdateMs = nowMs;
+                videoSettleYawSinSum = 0.0f;
+                videoSettleYawCosSum = 0.0f;
+                videoSettleYawSamples = 0U;
+              }
+            }
+            videoLegStartMs = nowMs;
+            activeCommand.yaw_permille = 0;
+            CommTest_UART_SendText((const uint8_t *)"VIDEO RETURN\r\n",
+                                   14U);
+          }
+        }
+        else if (videoPhase == (uint8_t)VIDEO_PHASE_RETURN)
+        {
+          if ((videoLegDurationMs > 0U) &&
+              ((nowMs - videoLegStartMs) >= videoLegDurationMs))
+          {
+            videoPhase = (uint8_t)VIDEO_PHASE_IDLE;
+            motionMode = (uint8_t)MOTION_MODE_OFF;
+            motionMissionLatched = 0U;
+            cruiseAwaitDepthSettle = 0U;
+            yawTurnStartRequest = 0U;
+            headingHoldStartRequest = 0U;
+            activeCommand.surge_permille = 0;
+            activeCommand.yaw_permille = 0;
+            YawController_Cancel(&yawController);
+            videoLegStartMs = 0U;
+            videoUseHardTurn = 0U;
+            CommTest_UART_SendText((const uint8_t *)"VIDEO DONE\r\n", 12U);
+          }
+        }
+#endif
       }
+#if APP_PITCH_HOLD_ENABLED
+      else if (motionMode == (uint8_t)MOTION_MODE_PITCH_HOLD)
+      {
+        /* Pitch PID only — no surge/yaw so home tip-tests stay clean. */
+        activeCommand.surge_permille = 0;
+        activeCommand.sway_permille = 0;
+        activeCommand.yaw_permille = 0;
+        YawController_Cancel(&yawController);
+        motionYawPermille = 0;
+        lastYawUpdateMs = 0U;
+        PublishYawDebug(0.0f, 0.0f, 0.0f, 0, 0U);
+      }
+#endif
       else if (motionMode == (uint8_t)MOTION_MODE_OFF)
       {
         YawController_Cancel(&yawController);
         motionYawPermille = 0;
         lastYawUpdateMs = 0U;
         PublishYawDebug(0.0f, 0.0f, 0.0f, 0, 0U);
+      }
+#endif
+
+#if APP_PITCH_HOLD_ENABLED
+      /* IMU pitch PID on vertical front/rear.
+       * Default: only MOTION_MODE_PITCH_HOLD (home tip test).
+       * APP_PITCH_HOLD_IN_MOTION=1 also runs it during cruise/video/turns. */
+      if ((verticalForceMode == 0) &&
+          ((activeCommand.control_flags & COMM_COMMAND_ARM_REQUEST) != 0U) &&
+          (
+#if APP_PITCH_HOLD_IN_MOTION
+           (motionMode != (uint8_t)MOTION_MODE_OFF)
+#else
+           (motionMode == (uint8_t)MOTION_MODE_PITCH_HOLD)
+#endif
+          ))
+      {
+        if (CommInterface_GetTelemetry(&telemetry, pdMS_TO_TICKS(10U)) &&
+            ((telemetry.status_flags & COMM_STATUS_ATTITUDE_VALID) != 0U))
+        {
+          float pitchDeg = (float)telemetry.pitch_cdeg / 100.0f;
+          float pitchTargetDeg = 0.0f;
+
+#if APP_PITCH_HOLD_TARGET_LEVEL
+          pitchTargetDeg = 0.0f;
+#else
+          pitchTargetDeg = pitchDeg;
+#endif
+
+          if ((pitchHoldStartRequest != 0U) ||
+              (!PitchController_IsActive(&pitchController)))
+          {
+            (void)PitchController_SetDirection(&pitchController,
+                                               livePitchDirection);
+            if (PitchController_StartHold(&pitchController, pitchTargetDeg))
+            {
+              pitchHoldStartRequest = 0U;
+              lastPitchUpdateMs = nowMs;
+            }
+          }
+
+          if (lastPitchUpdateMs == 0U)
+          {
+            pitchUpdatePeriodS = 0.02f;
+          }
+          else
+          {
+            pitchUpdatePeriodS =
+                (float)(nowMs - lastPitchUpdateMs) / 1000.0f;
+          }
+          if (pitchUpdatePeriodS < 0.001f)
+          {
+            pitchUpdatePeriodS = 0.02f;
+          }
+          else if (pitchUpdatePeriodS > 0.2f)
+          {
+            pitchUpdatePeriodS = 0.2f;
+          }
+
+          if (PitchController_Update(&pitchController,
+                                     pitchDeg,
+                                     pitchUpdatePeriodS,
+                                     &motionPitchPermille))
+          {
+            lastPitchUpdateMs = nowMs;
+            if (motionPitchPermille > (int16_t)APP_PITCH_CMD_LIMIT_PERMILLE)
+            {
+              motionPitchPermille = (int16_t)APP_PITCH_CMD_LIMIT_PERMILLE;
+            }
+            else if (motionPitchPermille <
+                     (int16_t)(-APP_PITCH_CMD_LIMIT_PERMILLE))
+            {
+              motionPitchPermille =
+                  (int16_t)(-APP_PITCH_CMD_LIMIT_PERMILLE);
+            }
+            activeCommand.pitch_permille = motionPitchPermille;
+          }
+          else
+          {
+            motionPitchPermille = 0;
+            activeCommand.pitch_permille = 0;
+          }
+        }
+        else
+        {
+          activeCommand.pitch_permille = 0;
+        }
+      }
+      else
+      {
+        PitchController_Cancel(&pitchController);
+        motionPitchPermille = 0;
+        lastPitchUpdateMs = 0U;
+        pitchHoldStartRequest = 0U;
+        activeCommand.pitch_permille = 0;
       }
 #endif
 
@@ -2243,9 +3319,9 @@ static void StartControlSafetyTask(void *argument)
   }
 }
 
-/* I2C1 (MPU6050 + HW-290) can hang after a reset or a glitch (slave holding
- * SDA low, DMA transfer never completing). Release the pins, clock the bus
- * free with up to nine SCL pulses, then re-initialise the peripheral. */
+/* I2C1 (BNO055, or legacy MPU6050 + HW-290) can hang after a reset or a
+ * glitch (slave holding SDA low). Release the pins, clock the bus free with
+ * up to nine SCL pulses, then re-initialise the peripheral. */
 static void Sensor_RecoverI2c1(void)
 {
   GPIO_InitTypeDef gpio = {0};
@@ -2286,13 +3362,9 @@ static void StartSensorTask(void *argument)
   TelemetrySnapshot_t telemetry;
   DepthSensorSnapshot_t depthSnapshot;
   uint32_t nowMs;
-  uint32_t lastImuStartMs = 0U;
   uint32_t lastImuDataMs = 0U;
-  uint32_t lastMagReadMs = 0U;
   uint32_t lastMagDataMs = 0U;
   uint32_t lastImuRetryMs;
-  uint32_t lastMagRetryMs;
-  uint8_t imuAddress = MPU6050_ADDR;
   bool imuDetected = false;
   bool magDetected = false;
   bool imuInitialized = false;
@@ -2300,12 +3372,23 @@ static void StartSensorTask(void *argument)
   bool imuValid = false;
   bool magValid = false;
   float filteredYawDeg = 0.0f;
-  HAL_StatusTypeDef magReadStatus;
   TickType_t lastWakeTime;
+#if APP_USE_BNO055
+  uint32_t lastBnoReadMs = 0U;
+  uint8_t bnoAddr = BNO055_ADDR_A_7BIT;
+  const uint8_t bnoCandidates[2] = {BNO055_ADDR_A_7BIT, BNO055_ADDR_B_7BIT};
+  uint8_t bnoIndex;
+#else
+  uint32_t lastImuStartMs = 0U;
+  uint32_t lastMagReadMs = 0U;
+  uint32_t lastMagRetryMs;
+  uint8_t imuAddress = MPU6050_ADDR;
+  HAL_StatusTypeDef magReadStatus;
 #if APP_KALMAN_ENABLED
   uint32_t lastYawFilterMs = 0U;
   float yawDtS;
   Kalman1D_t yawKalman;
+#endif
 #endif
 
   (void)argument;
@@ -2314,9 +3397,11 @@ static void StartSensorTask(void *argument)
   osDelay(100U);
   nowMs = HAL_GetTick();
   lastImuRetryMs = nowMs - SENSOR_RETRY_PERIOD_MS;
+#if !APP_USE_BNO055
   lastMagRetryMs = nowMs - SENSOR_RETRY_PERIOD_MS;
 #if APP_KALMAN_ENABLED
   Kalman1D_Init(&yawKalman, APP_KALMAN_YAW_Q, APP_KALMAN_YAW_R);
+#endif
 #endif
   DepthSensorService_Init(&hi2c3);
   DepthSensorService_ResetRetry(nowMs);
@@ -2329,8 +3414,8 @@ static void StartSensorTask(void *argument)
     /* Depth first: depth hold must never wait for the IMU / magnetometer. */
     DepthSensorService_Update(nowMs);
 
-    /* IMU or magnetometer dead for too long -> free and restart I2C1. */
-    if ((imuInitialized || magInitialized) &&
+    /* Attitude path dead for too long -> free and restart I2C1. */
+    if (imuInitialized &&
         (((nowMs - lastImuDataMs) > SENSOR_I2C_RECOVER_TIMEOUT_MS) ||
          (magFailCount >= 10U)) &&
         ((nowMs - lastI2c1RecoverMs) > SENSOR_I2C_RECOVER_PERIOD_MS))
@@ -2344,14 +3429,82 @@ static void StartSensorTask(void *argument)
       imuValid = false;
       magValid = false;
       magFailCount = 0U;
-#if APP_KALMAN_ENABLED
+#if !APP_USE_BNO055 && APP_KALMAN_ENABLED
       Kalman1D_Reset(&yawKalman);
 #endif
       lastImuRetryMs = nowMs;
+#if !APP_USE_BNO055
       lastMagRetryMs = nowMs;
+#endif
       nowMs = HAL_GetTick();
     }
 
+#if APP_USE_BNO055
+    /* Adafruit BNO055 NDOF on I2C1 (ADR low=0x28, high=0x29). */
+    if ((!imuInitialized) &&
+        ((nowMs - lastImuRetryMs) >= SENSOR_RETRY_PERIOD_MS) &&
+        (HAL_I2C_GetState(&hi2c1) == HAL_I2C_STATE_READY))
+    {
+      lastImuRetryMs = nowMs;
+      imuDetected = false;
+      magDetected = false;
+
+      for (bnoIndex = 0U; bnoIndex < 2U; ++bnoIndex)
+      {
+        bnoAddr = bnoCandidates[bnoIndex];
+        if (BNO055_Init(&bno055, &hi2c1, bnoAddr) == BNO055_OK)
+        {
+          imuDetected = true;
+          magDetected = true; /* internal mag fused in NDOF */
+          imuInitialized = true;
+          magInitialized = true;
+          imuValid = false;
+          magValid = false;
+          lastBnoReadMs = nowMs - IMU_SAMPLE_PERIOD_MS;
+          lastImuDataMs = nowMs;
+          lastMagDataMs = nowMs;
+          break;
+        }
+      }
+      nowMs = HAL_GetTick();
+    }
+
+    if (imuInitialized &&
+        ((nowMs - lastBnoReadMs) >= IMU_SAMPLE_PERIOD_MS) &&
+        (HAL_I2C_GetState(&hi2c1) == HAL_I2C_STATE_READY))
+    {
+      lastBnoReadMs = nowMs;
+
+      if ((BNO055_ReadOrientation(&bno055) == BNO055_OK) &&
+          (BNO055_ReadCalibration(&bno055) == BNO055_OK))
+      {
+        filteredYawDeg = Sensor_Heading360ToYaw180(bno055.heading_deg);
+        imuValid = true;
+        magValid = true;
+        lastImuDataMs = nowMs;
+        lastMagDataMs = nowMs;
+        magFailCount = 0U;
+        imuDbgRollCdeg = Sensor_DegreesToCentidegrees(bno055.roll_deg);
+        imuDbgPitchCdeg = Sensor_DegreesToCentidegrees(bno055.pitch_deg);
+        /* Pack calib into unused accel debug slots: sys/gyro/accel/mag 0..3. */
+        imuDbgAccelXMg = (int16_t)bno055.calib_sys;
+        imuDbgAccelYMg = (int16_t)bno055.calib_gyro;
+        imuDbgAccelZMg = (int16_t)bno055.calib_accel;
+        imuDbgGyroXCdps = (int16_t)bno055.calib_mag;
+      }
+      else if (magFailCount < 255U)
+      {
+        ++magFailCount;
+      }
+    }
+
+    if (imuInitialized &&
+        ((nowMs - lastImuDataMs) > IMU_STALE_TIMEOUT_MS))
+    {
+      imuValid = false;
+      magValid = false;
+    }
+#else
     /* Detect and initialize the IMU. AD0 selects either 0x68 or 0x69. */
     if ((!imuInitialized) &&
         ((nowMs - lastImuRetryMs) >= SENSOR_RETRY_PERIOD_MS))
@@ -2490,6 +3643,7 @@ static void StartSensorTask(void *argument)
     {
       lastImuStartMs = nowMs;
     }
+#endif /* APP_USE_BNO055 */
 
     /* Proven SD300/MS5837 driver on the robot's original I2C3 connector. */
     DepthSensorService_GetSnapshot(&depthSnapshot);
@@ -2522,8 +3676,13 @@ static void StartSensorTask(void *argument)
 
       if (imuValid)
       {
+#if APP_USE_BNO055
+        telemetry.roll_cdeg = Sensor_DegreesToCentidegrees(bno055.roll_deg);
+        telemetry.pitch_cdeg = Sensor_DegreesToCentidegrees(bno055.pitch_deg);
+#else
         telemetry.roll_cdeg = Sensor_DegreesToCentidegrees(mpu6050.roll);
         telemetry.pitch_cdeg = Sensor_DegreesToCentidegrees(mpu6050.pitch);
+#endif
         telemetry.status_flags |= COMM_STATUS_ATTITUDE_VALID;
       }
       else
@@ -2595,6 +3754,24 @@ static int16_t Sensor_DegreesToCentidegrees(float degrees)
   scaled += (scaled >= 0.0f) ? 0.5f : -0.5f;
   return (int16_t)scaled;
 }
+
+#if APP_USE_BNO055
+/* BNO heading is 0..360; yaw PID / telemetry use signed ±180. */
+static float Sensor_Heading360ToYaw180(float heading_deg)
+{
+  float yaw = heading_deg;
+
+  while (yaw > 180.0f)
+  {
+    yaw -= 360.0f;
+  }
+  while (yaw <= -180.0f)
+  {
+    yaw += 360.0f;
+  }
+  return yaw;
+}
+#endif
 
 static int32_t Sensor_MetresToMillimetres(float metres)
 {

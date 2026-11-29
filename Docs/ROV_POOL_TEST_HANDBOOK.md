@@ -17,20 +17,47 @@ Use STM32CubeIDE / ST-Link. After flash, power-cycle the ROV.
 
 ## 2. Pool video command sequence
 
+One-shot mission (depth + leg time only):
+
+```
+clear
+arm
+startvideo 0.5 20
+```
+
+Aliases: `video 0.5 20` · `starsvideo 0.5 20`  
+GUI: **Start Video** (depth m + time s fields).
+
+What happens:
+
+1. Depth hold dives toward the target (e.g. 0.5 m).
+2. Waits until depth is stable (~±8 cm for ~1.5 s).
+3. Locks **current IMU yaw**, cruises **forward** for the leg time (e.g. 20 s).
+4. Turns **180°** in place (`VIDEO TURN` → then `VIDEO RETURN`).
+5. Cruises forward again for the same leg time (back toward the start).
+6. Stops surge, keeps depth hold (`VIDEO DONE`).
+7. If Bluetooth drops mid-run, mission keeps going on the latest ELF.
+8. Abort with `mstop` / Stop video / `disarm` / estop when the link is up.
+
+Hardcoded-turn video (no IMU 180 — timed right yaw, then settle + new IMU):
+
+```
+clear
+arm
+videohardcoded 0.5 20 1.5 250 2
+```
+
+Params: depth_m · leg_s · turn_s · yaw_speed(+right) · settle_s  
+GUI: **Video_hardcoded**. STM32: `VIDEOHC START` → `OUT` → `HTURN` → `SETTLE` → `RETURN` → `DONE`.
+
+Manual cruise (no auto 180/return) still works:
+
 ```
 clear
 arm
 depth 0.5
 cruise on
 ```
-
-What happens:
-
-1. Depth hold starts (dives toward 0.5 m).
-2. Cruise **waits** until depth is stable (~±8 cm for ~1.5 s).
-3. Then locks **current yaw as target** and drives **forward**.
-4. If Bluetooth drops, **mission should keep running** (depth + cruise) on the latest ELF.
-5. Stop only with `mstop` / `cruise off` / `disarm` / estop when link is up again.
 
 ---
 

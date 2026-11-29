@@ -77,8 +77,10 @@ class GuiState:
             with contextlib.redirect_stdout(buffer):
                 rc.handle_command(self.console, line)
             if word in ("left", "right", "yaw180", "forward", "fwd", "backward",
-                        "back", "strafe", "cruise", "cruiseback", "yawhold",
-                        "heading", "mstop", "estop", "disarm"):
+                        "back", "strafe", "cruise", "cruiseback", "startvideo",
+                        "video", "starsvideo", "videohardcoded", "video_hardcoded",
+                        "videohc", "yawhold", "heading", "mstop", "estop",
+                        "disarm"):
                 self.last_motion_cmd = line
             self._append(f">> {line}")
             for out in buffer.getvalue().splitlines():

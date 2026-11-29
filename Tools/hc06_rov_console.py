@@ -159,10 +159,10 @@ class RovConsole:
         self.state_lock = threading.Lock()
         self.tx_lock = threading.Lock()
         self.sequence = 0
-        # Keep the interactive prompt readable. Live telemetry can be enabled
-        # explicitly with "watch on" after command tests are complete.
+        # Keep the interactive prompt readable. Live print is off by default;
+        # CSV still records everything. Use "watch on" / "quiet off" if needed.
         self.show_live = False
-        self.print_ascii = True
+        self.print_ascii = False
         # Latest motor report from the STM32 ("MOT" lines), used by the GUI.
         self.motor_pwm = [1500] * 8
         self.motion_mode = 0
@@ -171,11 +171,18 @@ class RovConsole:
         # Latest yaw-hold debug from STM32 ("YAWDBG" lines).
         self.yaw_dbg: dict | None = None
         self.yaw_dbg_updated_at = 0.0
+        self.depth_dbg: dict | None = None
+        self.depth_dbg_updated_at = 0.0
         self.ascii_log: deque = deque(maxlen=200)
         self.yaw_dbg_log_path = log_path.with_name(
             log_path.stem.replace("rov_telemetry", "yaw_debug") + ".csv"
             if "rov_telemetry" in log_path.stem
             else log_path.stem + "_yaw_debug.csv"
+        )
+        self.depth_dbg_log_path = log_path.with_name(
+            log_path.stem.replace("rov_telemetry", "depth_debug") + ".csv"
+            if "rov_telemetry" in log_path.stem
+            else log_path.stem + "_depth_debug.csv"
         )
         self.yaw_dbg_log = self.yaw_dbg_log_path.open(
             "w", newline="", encoding="utf-8"
@@ -206,6 +213,24 @@ class RovConsole:
                 "m8",
             ]
         )
+        self.depth_dbg_log = self.depth_dbg_log_path.open(
+            "w", newline="", encoding="utf-8"
+        )
+        self.depth_dbg_writer = csv.writer(self.depth_dbg_log)
+        self.depth_dbg_writer.writerow(
+            [
+                "host_time",
+                "depth_set_m",
+                "depth_m",
+                "depth_error_m",
+                "heave_permille",
+                "active",
+                "m1",
+                "m2",
+                "m3",
+                "m4",
+            ]
+        )
         self.stopped = False
         self.reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
         self.sender_thread = threading.Thread(target=self._sender_loop, daemon=True)
@@ -216,9 +241,15 @@ class RovConsole:
                 "host_time",
                 "uptime_ms",
                 "depth_m",
+                "depth_set_m",
+                "depth_error_m",
+                "heave_permille",
                 "roll_deg",
                 "pitch_deg",
                 "yaw_deg",
+                "yaw_target_deg",
+                "yaw_error_deg",
+                "yaw_cmd_permille",
                 "status_hex",
                 "status_names",
                 "telemetry_sequence",
@@ -246,6 +277,8 @@ class RovConsole:
         self.log_stream.close()
         self.yaw_dbg_log.flush()
         self.yaw_dbg_log.close()
+        self.depth_dbg_log.flush()
+        self.depth_dbg_log.close()
 
     def update_command(self, **changes: object) -> None:
         with self.state_lock:
@@ -341,6 +374,9 @@ class RovConsole:
             if line.startswith("YAWDBG "):
                 self._parse_yaw_dbg_line(line)
                 continue
+            if line.startswith("DEPTHDBG "):
+                self._parse_depth_dbg_line(line)
+                continue
             self.ascii_log.append((time.time(), line))
             if self.print_ascii:
                 print(f"\nSTM32: {line}")
@@ -419,17 +455,55 @@ class RovConsole:
         except (ValueError, KeyError, IndexError):
             pass
 
+    def _parse_depth_dbg_line(self, line: str) -> None:
+        try:
+            info = dict(p.split("=", 1) for p in line[9:].split() if "=" in p)
+            dbg = {
+                "depth_set_m": int(info["s"]) / 1000.0,
+                "depth_m": int(info["m"]) / 1000.0,
+                "depth_error_m": int(info["e"]) / 1000.0,
+                "heave_permille": int(info["h"]),
+                "active": info.get("a", "0") == "1",
+            }
+            self.depth_dbg = dbg
+            self.depth_dbg_updated_at = time.time()
+            self.depth_dbg_writer.writerow(
+                [
+                    datetime.now().isoformat(timespec="milliseconds"),
+                    f"{dbg['depth_set_m']:.3f}",
+                    f"{dbg['depth_m']:.3f}",
+                    f"{dbg['depth_error_m']:.3f}",
+                    dbg["heave_permille"],
+                    int(dbg["active"]),
+                    self.motor_pwm[0],
+                    self.motor_pwm[1],
+                    self.motor_pwm[2],
+                    self.motor_pwm[3],
+                ]
+            )
+            self.depth_dbg_log.flush()
+        except (ValueError, KeyError, IndexError):
+            pass
+
     def _handle_telemetry(self, telemetry: Telemetry) -> None:
         self.latest_telemetry = telemetry
         names = status_text(telemetry.status_flags)
+        depth_dbg = self.depth_dbg
+        yaw_dbg = self.yaw_dbg
         self.log_writer.writerow(
             [
                 datetime.fromtimestamp(telemetry.received_at).isoformat(timespec="milliseconds"),
                 telemetry.uptime_ms,
                 f"{telemetry.depth_mm / 1000.0:.3f}",
+                f"{depth_dbg['depth_set_m']:.3f}" if depth_dbg else "",
+                f"{depth_dbg['depth_error_m']:.3f}" if depth_dbg else "",
+                depth_dbg["heave_permille"] if depth_dbg else "",
                 f"{telemetry.roll_cdeg / 100.0:.2f}",
                 f"{telemetry.pitch_cdeg / 100.0:.2f}",
                 f"{telemetry.yaw_cdeg / 100.0:.2f}",
+                f"{yaw_dbg['target_deg']:.2f}" if yaw_dbg else "",
+                f"{yaw_dbg['error_deg']:.2f}" if yaw_dbg else "",
+                yaw_dbg["yaw_cmd_permille"] if yaw_dbg else "",
                 f"0x{telemetry.status_flags:04X}",
                 names,
                 telemetry.sequence,
@@ -438,12 +512,14 @@ class RovConsole:
         )
         self.log_stream.flush()
         if self.show_live:
+            d_err = f"{depth_dbg['depth_error_m']:+.3f}" if depth_dbg else "n/a"
+            y_err = f"{yaw_dbg['error_deg']:+.2f}" if yaw_dbg else "n/a"
             print(
                 "\r"
                 f"depth={telemetry.depth_mm / 1000.0:6.3f} m  "
-                f"roll={telemetry.roll_cdeg / 100.0:7.2f}  "
-                f"pitch={telemetry.pitch_cdeg / 100.0:7.2f}  "
+                f"derr={d_err:>7}  "
                 f"yaw={telemetry.yaw_cdeg / 100.0:7.2f}  "
+                f"yerr={y_err:>7}  "
                 f"status=0x{telemetry.status_flags:04X}",
                 end="",
                 flush=True,
@@ -463,6 +539,8 @@ def print_help() -> None:
 Commands:
   status             show current command and latest telemetry
   watch on|off       enable/disable the live telemetry line
+  quiet on|off       hide STM32 ascii spam (CSV still records). Default: on
+  logs               print paths of telemetry / yaw / depth CSV logs
   ping               test the HC-06 link
   clear              clear Emergency Stop, remaining disarmed
   arm                request arm (needed before depth hold can move thrusters)
@@ -487,15 +565,26 @@ Commands:
   backward on|off    open-loop surge backward (can drift; needs arm)
   cruise on|off      after depth settles (if hold on), lock yaw + surge fwd
   cruiseback on|off  same; reverse surge (waits for depth if hold on)
+  startvideo <m> <s> video run: dive → latch yaw → cruise out → IMU 180 → return
+                     (aliases: video, starsvideo). Needs clear/arm first.
+  videohardcoded <m> <leg_s> <turn_s> [yaw_speed] [settle_s]
+                     same path but timed open-loop right yaw (no IMU 180),
+                     then settle, then latch NEW IMU heading for return.
+                     aliases: video_hardcoded, videohc. yaw_speed default 250,
+                     settle default 3 s.
   yawhold on|off     yaw PID only (no surge) — twist hull by hand to tune
-  yaw180             in-place 180 turn using mag yaw PID (needs arm + YAW_VALID)
-  left [deg]         in-place turn LEFT (default 90 deg, closed loop on mag yaw)
+  pitchhold on|off   pitch PID only (no surge/yaw) — tip nose, watch M1–M4
+  yaw180             in-place 180 turn using IMU yaw PID (needs arm + YAW_VALID)
+  left [deg]         in-place turn LEFT (default 90 deg, closed loop on IMU yaw)
   right [deg]        in-place turn RIGHT (default 90 deg)
   strafe left|right  open-loop sideways thrust; 'strafe off' stops
   yawdir +|-         flip heading polarity if turns go the wrong way / time out
-  mstop              stop forward/backward/yaw/strafe motion
+  pitchdir +|-       flip pitch polarity if nose fights the wrong way
+  mstop              stop forward/backward/yaw/strafe/pitch motion
   yawpid             read yaw PID gains
   yawpid <kp> <ki> <kd>  set yaw PID (classic floats, max 50)
+  pitchpid           read pitch PID gains (IMU level hold on verticals)
+  pitchpid <kp> <ki> <kd>  set pitch PID (classic floats, max 50)
   neutral            zero all manual axes
   up                 request STM32 ROM bootloader over HC-06, then close console
   help               show this list
@@ -531,9 +620,8 @@ def handle_command(console: RovConsole, line: str) -> str:
             console.show_live = words[1].lower() == "on"
             if console.show_live:
                 print(
-                    "Live telemetry enabled. You should see a updating depth/roll/pitch/yaw line. "
-                    "If nothing appears after ~2 s, the HC-06 link is not delivering binary telemetry "
-                    "(check COM port, parity=even, STM32 powered, and that the GUI is NOT also open)."
+                    "Live telemetry enabled (depth + depth_err + yaw + yaw_err). "
+                    "CSV keeps recording either way."
                 )
                 telemetry = console.latest_telemetry
                 if telemetry is None:
@@ -545,7 +633,20 @@ def handle_command(console: RovConsole, line: str) -> str:
                         f"flags={status_text(telemetry.status_flags)}"
                     )
             else:
-                print("Live telemetry disabled.")
+                print("Live telemetry line disabled (CSV still recording).")
+        elif command == "quiet" and len(words) == 2:
+            if words[1].lower() not in ("on", "off"):
+                raise ValueError("use 'quiet on' or 'quiet off'")
+            console.print_ascii = words[1].lower() == "off"
+            print(
+                "STM32 ascii print "
+                + ("hidden" if not console.print_ascii else "shown")
+                + ". CSV logs keep recording."
+            )
+        elif command == "logs":
+            print(f"Telemetry: {console.log_path.resolve()}")
+            print(f"Yaw debug: {console.yaw_dbg_log_path.resolve()}")
+            print(f"Depth debug: {console.depth_dbg_log_path.resolve()}")
         elif command == "ping":
             console.send_ascii("PING")
         elif command == "clear":
@@ -738,6 +839,76 @@ def handle_command(console: RovConsole, line: str) -> str:
             else:
                 console.send_ascii("MSTOP")
                 print("Motion stopped (MSTOP).")
+        elif command in ("startvideo", "video", "starsvideo"):
+            if len(words) != 3:
+                raise ValueError(
+                    "use 'startvideo <depth_m> <time_s>' "
+                    "(aliases: video, starsvideo)"
+                )
+            depth_m = float(words[1])
+            time_s = float(words[2])
+            if not 0.0 <= depth_m <= 5.0:
+                raise ValueError("depth must be between 0.0 and 5.0 metres")
+            if not 3.0 <= time_s <= 300.0:
+                raise ValueError("time must be between 3 and 300 seconds")
+            state = console.get_command()
+            if state.emergency_stop or (not state.armed):
+                print("Run 'clear' then 'arm' before startvideo.")
+            else:
+                console.update_command(
+                    depth_mm=round(depth_m * 1000.0), depth_hold=True
+                )
+                console.send_ascii(f"STARTVIDEO {depth_m:g} {time_s:g}")
+                print(
+                    f"STARTVIDEO depth={depth_m:.3f} m  leg={time_s:g} s — "
+                    "dive → latch IMU yaw → cruise out → IMU 180° → cruise back. "
+                    "STM32: VIDEO START / OUT / TURN / RETURN / DONE. "
+                    "Stop with mstop / estop."
+                )
+        elif command in ("videohardcoded", "video_hardcoded", "videohc"):
+            if len(words) not in (4, 5, 6):
+                raise ValueError(
+                    "use 'videohardcoded <depth_m> <leg_s> <turn_s> "
+                    "[yaw_speed] [settle_s]' "
+                    "(aliases: video_hardcoded, videohc)"
+                )
+            depth_m = float(words[1])
+            leg_s = float(words[2])
+            turn_s = float(words[3])
+            yaw_speed = float(words[4]) if len(words) >= 5 else 250.0
+            settle_s = float(words[5]) if len(words) >= 6 else 3.0
+            if not 0.0 <= depth_m <= 5.0:
+                raise ValueError("depth must be between 0.0 and 5.0 metres")
+            if not 3.0 <= leg_s <= 300.0:
+                raise ValueError("leg time must be between 3 and 300 seconds")
+            if not 0.3 <= turn_s <= 30.0:
+                raise ValueError("turn time must be between 0.3 and 30 seconds")
+            if not 0.5 <= settle_s <= 15.0:
+                raise ValueError("settle time must be between 0.5 and 15 seconds")
+            if yaw_speed == 0.0 or not -600.0 <= yaw_speed <= 600.0:
+                raise ValueError(
+                    "yaw_speed must be non-zero and between -600 and +600 "
+                    "(+ = right, - = left; try 200–300 first)"
+                )
+            state = console.get_command()
+            if state.emergency_stop or (not state.armed):
+                print("Run 'clear' then 'arm' before videohardcoded.")
+            else:
+                console.update_command(
+                    depth_mm=round(depth_m * 1000.0), depth_hold=True
+                )
+                console.send_ascii(
+                    f"VIDEOHC {depth_m:g} {leg_s:g} {turn_s:g} "
+                    f"{yaw_speed:g} {settle_s:g}"
+                )
+                print(
+                    f"VIDEOHC depth={depth_m:.3f} m  leg={leg_s:g} s  "
+                    f"turn={turn_s:g} s  yaw={yaw_speed:g}  settle={settle_s:g} s — "
+                    "dive → IMU cruise out → timed open-loop yaw → settle → "
+                    "NEW IMU latch → cruise back. "
+                    "STM32: VIDEOHC START / OUT / HTURN / SETTLE / RETURN / DONE. "
+                    "Stop with mstop / estop."
+                )
         elif command in ("yawhold", "heading"):
             if len(words) != 2 or words[1].lower() not in ("on", "off"):
                 raise ValueError("use 'yawhold on' or 'yawhold off'")
@@ -748,10 +919,28 @@ def handle_command(console: RovConsole, line: str) -> str:
                 else:
                     console.send_ascii("YAWHOLD")
                     print(
-                        "YAWHOLD ON — locks current mag heading (no forward thrust). "
+                        "YAWHOLD ON — locks current IMU heading (no forward thrust). "
                         "Twist the ROV left/right by hand and watch M5–M8 fight the twist "
                         "in the GUI (like early depth PID). Tune with yawpid / yawdir. "
                         "'yawhold off' / mstop to stop. Needs YAW_VALID."
+                    )
+            else:
+                console.send_ascii("MSTOP")
+                print("Motion stopped (MSTOP).")
+        elif command in ("pitchhold", "pitch"):
+            if len(words) != 2 or words[1].lower() not in ("on", "off"):
+                raise ValueError("use 'pitchhold on' or 'pitchhold off'")
+            if words[1].lower() == "on":
+                state = console.get_command()
+                if state.emergency_stop or (not state.armed):
+                    print("Run 'clear' then 'arm' before pitchhold.")
+                else:
+                    console.send_ascii("PITCHHOLD")
+                    print(
+                        "PITCHHOLD ON — holds pitch level ~0° (no surge/yaw). "
+                        "Tip the nose up/down by hand and watch M1–M4 (verticals) "
+                        "fight the tip. Tune with pitchpid / pitchdir. "
+                        "'pitchhold off' / mstop to stop. Needs ATTITUDE_VALID."
                     )
             else:
                 console.send_ascii("MSTOP")
@@ -805,6 +994,14 @@ def handle_command(console: RovConsole, line: str) -> str:
                 f"Yaw heading polarity {words[1]} (live). Use '-' if turns spin the "
                 "wrong way or end in YAW TIMEOUT."
             )
+        elif command == "pitchdir":
+            if len(words) != 2 or words[1] not in ("+", "-"):
+                raise ValueError("use 'pitchdir +' or 'pitchdir -'")
+            console.send_ascii(f"PITCHDIR{words[1]}")
+            print(
+                f"Pitch polarity {words[1]} (live). Use the opposite sign if the "
+                "nose fights the wrong way when you tip it."
+            )
         elif command == "mstop":
             console.send_ascii("MSTOP")
             print("Motion stopped (MSTOP).")
@@ -826,6 +1023,27 @@ def handle_command(console: RovConsole, line: str) -> str:
                 )
             else:
                 raise ValueError("use 'yawpid' or 'yawpid <kp> <ki> <kd>'")
+        elif command == "pitchpid":
+            if len(words) == 1:
+                console.send_ascii("PITCHPID")
+                print(
+                    "Requested pitch PID gains; wait for STM32: "
+                    "PITCHPID <kp> <ki> <kd>"
+                )
+            elif len(words) == 4:
+                kp = float(words[1])
+                ki = float(words[2])
+                kd = float(words[3])
+                for name, value in (("kp", kp), ("ki", ki), ("kd", kd)):
+                    if not 0.0 <= value <= 50.0:
+                        raise ValueError(f"{name} must be between 0 and 50")
+                console.send_ascii(f"PITCHPID {kp} {ki} {kd}")
+                print(
+                    f"Sent PITCHPID {kp} {ki} {kd} — IMU pitch level hold "
+                    "(front/rear verticals). Applies live; reverts on reboot."
+                )
+            else:
+                raise ValueError("use 'pitchpid' or 'pitchpid <kp> <ki> <kd>'")
         elif command == "up":
             confirmation = input("Type BOOT to enter the STM32 bootloader: ")
             if confirmation == "BOOT":
@@ -877,8 +1095,10 @@ def main() -> int:
     console = RovConsole(uart, log_path)
     console.start()
     print(f"Connected to HC-06 on {args.port} at {args.baud}, parity={args.parity}")
-    print("Starting in EMERGENCY STOP. Current firmware is neutral-only.")
+    print("Starting in EMERGENCY STOP. Ascii spam quiet by default; CSV still records.")
     print(f"Telemetry log: {log_path.resolve()}")
+    print(f"Yaw debug log: {console.yaw_dbg_log_path.resolve()}")
+    print(f"Depth debug log: {console.depth_dbg_log_path.resolve()}")
     print_help()
 
     try:
@@ -893,7 +1113,10 @@ def main() -> int:
     finally:
         console.stop()
         uart.close()
-        print(f"Emergency Stop sent. Log saved to {log_path.resolve()}")
+        print("Emergency Stop sent. Logs saved:")
+        print(f"  {log_path.resolve()}")
+        print(f"  {console.yaw_dbg_log_path.resolve()}")
+        print(f"  {console.depth_dbg_log_path.resolve()}")
     return 0
 
 

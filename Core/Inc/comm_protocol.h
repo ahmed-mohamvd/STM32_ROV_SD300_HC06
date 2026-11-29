@@ -53,6 +53,8 @@ typedef struct
   int16_t sway_permille;
   int16_t heave_permille;
   int16_t yaw_permille;
+  /* Local-only: pitch mix on verticals (not in v1 binary command payload). */
+  int16_t pitch_permille;
   int32_t depth_setpoint_mm;
   uint32_t received_at_ms;
   uint8_t sequence;

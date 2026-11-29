@@ -20,6 +20,7 @@ static void CommInterface_MakeCommandNeutral(ControlCommand_t *command)
   command->surge_permille = 0;
   command->sway_permille = 0;
   command->heave_permille = 0;
+  command->pitch_permille = 0;
   command->yaw_permille = 0;
   command->depth_setpoint_mm = 0;
 }

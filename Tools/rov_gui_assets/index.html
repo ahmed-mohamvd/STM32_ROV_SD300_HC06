@@ -220,6 +220,22 @@
         <button onclick="send('yaw180')">180&deg;</button>
       </div>
       <div class="row">
+        <span class="lbl">Video</span>
+        <input type="number" id="videoDepthIn" value="0.50" min="0" max="5" step="0.05" title="target depth (m)"> m
+        <input type="number" id="videoTimeIn" value="20" min="3" max="300" step="1" title="one-leg time (s)"> s
+        <button class="go" onclick="send('startvideo '+val('videoDepthIn')+' '+val('videoTimeIn'))">Start Video</button>
+        <button class="stop" onclick="send('mstop')">Stop video</button>
+      </div>
+      <div class="row">
+        <span class="lbl">Video_hardcoded</span>
+        <input type="number" id="hcDepthIn" value="0.50" min="0" max="5" step="0.05" title="depth (m)"> m
+        <input type="number" id="hcLegIn" value="20" min="3" max="300" step="1" title="forward leg (s)"> leg s
+        <input type="number" id="hcTurnIn" value="1.5" min="0.3" max="30" step="0.1" title="open-loop turn time (s)"> turn s
+        <input type="number" id="hcYawIn" value="250" min="-600" max="600" step="10" title="yaw speed (+right, -left)"> yaw
+        <input type="number" id="hcSettleIn" value="3" min="0.5" max="15" step="0.5" title="settle before new IMU latch (s)"> settle s
+        <button class="go" onclick="send('videohardcoded '+val('hcDepthIn')+' '+val('hcLegIn')+' '+val('hcTurnIn')+' '+val('hcYawIn')+' '+val('hcSettleIn'))">Video_hardcoded</button>
+      </div>
+      <div class="row">
         <span class="lbl">Command</span>
         <input type="text" id="cmdIn" class="cmd" placeholder="any console command: pid 0.2 0 0, m5+, s6-, yawdir -, help ...">
         <button onclick="sendBox()">Send</button>
@@ -289,7 +305,7 @@ function placeBadge(m) {
 }
 
 /* ---------- chips ---------- */
-const MODE_CHIPS = ['IDLE','FORWARD','BACKWARD','CRUISE','CRUISE BACK','YAW HOLD','TURN LEFT','TURN RIGHT','STRAFE LEFT','STRAFE RIGHT','DEPTH HOLD','RISE','DIVE'];
+const MODE_CHIPS = ['IDLE','FORWARD','BACKWARD','CRUISE','CRUISE BACK','YAW HOLD','OPEN YAW','TURN LEFT','TURN RIGHT','STRAFE LEFT','STRAFE RIGHT','DEPTH HOLD','RISE','DIVE'];
 $('modeChips').innerHTML = MODE_CHIPS.map(n => '<span class="pill" data-mode="' + n + '">' + n + '</span>').join('');
 const FLAG_GOOD = ['ARMED','LINK_OK','DEPTH_VALID','ATTITUDE_VALID','YAW_VALID','DEPTH_HOLD_ACTIVE','IMU_DETECTED','DEPTH_DETECTED','MAG_DETECTED'];
 const FLAG_BAD = ['FAILSAFE','SENSOR_FAULT','CONTROL_FAULT','CRC_ERROR'];
@@ -312,6 +328,7 @@ function deriveMode(s) {
   else if (m === 6) { active.add('CRUISE'); big = 'CRUISE'; }
   else if (m === 7) { active.add('CRUISE BACK'); big = 'CRUISE BACK'; }
   else if (m === 8) { active.add('YAW HOLD'); big = 'YAW HOLD'; }
+  else if (m === 9) { active.add('OPEN YAW'); big = 'OPEN YAW'; }
   else if (m === 3) {
     const y = logical(4);               // FL: positive logical thrust = turn right
     if (Math.abs(y) > DEAD) {

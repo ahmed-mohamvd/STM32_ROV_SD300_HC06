@@ -8,6 +8,8 @@
  * - motion modes (forward/back/yaw180) may drive horizontals with depth-hold
  * - PWM is hard-clamped around 1500 us for first live tests
  */
+/* 1 = Adafruit BNO055 on I2C1 (replaces MPU6050 + HW-290 yaw path). */
+#define APP_USE_BNO055                          1U
 #define APP_SENSOR_TASK_ENABLED        1U
 #define APP_MOTOR_NEUTRAL_TEST         0U
 #define APP_SINGLE_MOTOR_TEST_ENABLED  1U
@@ -18,7 +20,7 @@
 #define APP_MANUAL_HORIZONTAL_ENABLED  0U
 #define APP_MOTION_MODES_ENABLED       1U
 /* Open-loop surge for forward/backward pool tests (permille). */
-#define APP_MOTION_SURGE_PERMILLE      450
+#define APP_MOTION_SURGE_PERMILLE      550
 /* Open-loop strafe (sideways) for LEFT/RIGHT strafe tests (permille). */
 #define APP_MOTION_SWAY_PERMILLE       450
 /* Keep mag yaw locked while surging/strafing so thruster imbalance does not drift. */
@@ -35,7 +37,37 @@
 #define APP_CRUISE_DEPTH_SETTLE_MS     1500U
 /* Default turn for the LEFT / RIGHT commands (degrees) and safety timeout. */
 #define APP_MOTION_TURN_DEFAULT_DEG    90.0f
-#define APP_MOTION_TURN_TIMEOUT_MS     15000U
+/* Extra time so a soft video 180 can finish without YAW TIMEOUT. */
+#define APP_MOTION_TURN_TIMEOUT_MS     25000U
+
+/* One-shot video run: dive → latch yaw → cruise out T → 180° → cruise back T.
+ * Command: STARTVIDEO <depth_m> <time_s>  (aliases on PC: startvideo / video). */
+#define APP_VIDEO_MISSION_ENABLED      1U
+#define APP_VIDEO_MIN_LEG_S            3.0f
+#define APP_VIDEO_MAX_LEG_S          300.0f
+/* Forward legs in STARTVIDEO (outbound + return). Higher than normal cruise. */
+#define APP_VIDEO_SURGE_PERMILLE       650
+/* Soft cap on IMU 180° yaw cmd during STARTVIDEO turn (slower spin). */
+#define APP_VIDEO_TURN_YAW_CMD_LIMIT_PERMILLE  300
+/* Video dive→forward: looser/faster than normal cruise settle so verticals
+ * keep working while surge starts sooner (was waiting ~1.5 s inside 8 cm). */
+#define APP_VIDEO_DEPTH_SETTLE_BAND_M  0.20f
+#define APP_VIDEO_DEPTH_SETTLE_MS      600U
+/* Video IMU turn: +1 = RIGHT/clockwise, -1 = LEFT/CCW (same sign as RIGHT/LEFT).
+ * Extra is added under 179° so Wrap180 does not flip to the other side. */
+#define APP_VIDEO_TURN_SIGN            1
+#define APP_VIDEO_TURN_EXTRA_DEG       10.0f
+
+/* Hardcoded-turn video: open-loop right yaw for N seconds (no IMU 180),
+ * then settle, then latch a NEW IMU heading for the return leg.
+ * Command: VIDEOHC <depth_m> <leg_s> <turn_s> [yaw_permille] [settle_s] */
+#define APP_VIDEO_HC_DEFAULT_YAW_PERMILLE  250
+#define APP_VIDEO_HC_MAX_YAW_PERMILLE      600
+#define APP_VIDEO_HC_MIN_TURN_S            0.3f
+#define APP_VIDEO_HC_MAX_TURN_S           30.0f
+#define APP_VIDEO_HC_DEFAULT_SETTLE_S      3.0f
+#define APP_VIDEO_HC_MIN_SETTLE_S          0.5f
+#define APP_VIDEO_HC_MAX_SETTLE_S         15.0f
 
 /* Runtime command and telemetry link. 1 selects the sealed-hull HC-06 link on
  * USART1 (PA9/PA10, 9600 baud, 8 data bits + even parity, one stop bit).
@@ -100,24 +132,48 @@
 
 /* Classic yaw PID for in-place 180° turn (mag yaw). Same gain style as depth. */
 #define APP_YAW_HOLD_ENABLED                    1U
-/* Gentle yaw: high Kp made "correct drift" look like hard left/right spins. */
-#define APP_YAW_HOLD_KP                         0.08f
-#define APP_YAW_HOLD_KI                         0.0f
-#define APP_YAW_HOLD_KD                         0.02f
+/* Gentle yaw: a little Ki removes steady drift; Kd damps weave. */
+#define APP_YAW_HOLD_KP                         0.05f
+#define APP_YAW_HOLD_KI                         0.00f
+#define APP_YAW_HOLD_KD                         0.00f
 #define APP_YAW_HOLD_KE                         1.0f
 #define APP_YAW_HOLD_KU                       100.0f
 #define APP_YAW_HOLD_SAT                        1.0f
 #define APP_YAW_HOLD_KN                        10.0f
 #define APP_YAW_HOLD_SAMPLE_TIME_S              0.02f
-#define APP_YAW_HOLD_DEADBAND_DEG               8.0f
-#define APP_YAW_HOLD_COMPLETE_DEG               10.0f
+#define APP_YAW_HOLD_DEADBAND_DEG               4.0f
+/* Was 10° — turn declared done early → return path a few deg off. */
+#define APP_YAW_HOLD_COMPLETE_DEG               5.0f
 #define APP_YAW_HOLD_PWM_BOOST_US              20.0f
 #define APP_YAW_HOLD_PWM_LIMIT_US             120.0f
 /* Log 2026-11-25: error and cmd same sign while yaw ran away → invert. */
 #define APP_YAW_HOLD_DIRECTION                 (-1)
 /* While cruising, cap yaw soft so surge dominates (straight line first). */
-#define APP_CRUISE_YAW_CMD_LIMIT_PERMILLE       200
+#define APP_CRUISE_YAW_CMD_LIMIT_PERMILLE       300
 #define APP_YAW_SENSOR_STALE_MS               300U
+
+/* Pitch hold from IMU (front/rear vertical differential).
+ * Target 0° = keep level. Flip APP_PITCH_HOLD_DIRECTION if nose fights wrong.
+ * IN_MOTION=0 → pitch PID only in pitchhold test mode (cruise/video stay clean).
+ * Set IN_MOTION=1 later when pool pitch leveling is wanted with cruise. */
+#define APP_PITCH_HOLD_ENABLED                  1U
+#define APP_PITCH_HOLD_IN_MOTION                0U
+#define APP_PITCH_HOLD_TARGET_LEVEL             1U
+#define APP_PITCH_HOLD_KP                       0.20f
+#define APP_PITCH_HOLD_KI                       0.02f
+#define APP_PITCH_HOLD_KD                       0.05f
+#define APP_PITCH_HOLD_KE                       1.0f
+#define APP_PITCH_HOLD_KU                     100.0f
+#define APP_PITCH_HOLD_SAT                      1.0f
+#define APP_PITCH_HOLD_KN                      10.0f
+#define APP_PITCH_HOLD_SAMPLE_TIME_S            0.02f
+/* Wider band so small hand-yaw / noise does not twitch verticals (~was 3). */
+#define APP_PITCH_HOLD_DEADBAND_DEG             5.0f
+#define APP_PITCH_HOLD_PWM_BOOST_US            25.0f
+#define APP_PITCH_HOLD_PWM_LIMIT_US           150.0f
+#define APP_PITCH_HOLD_DIRECTION                1
+#define APP_PITCH_CMD_LIMIT_PERMILLE          400
+#define APP_PITCH_SENSOR_STALE_MS             300U
 
 /* Per-motor spin sign for vertical thrusters (+1 normal, -1 reverse one motor).
  * If one thruster spins opposite to the other three, set only that one to -1. */

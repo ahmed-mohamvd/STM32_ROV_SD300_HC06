@@ -159,6 +159,7 @@ void YawController_Cancel(YawController_t *controller)
   controller->active = false;
   controller->complete = false;
   controller->hold_mode = false;
+  controller->target_yaw_deg = 0.0f;
   controller->err_yaw_deg = 0.0f;
   controller->out_yaw = 0.0f;
   controller->output_permille = 0.0f;

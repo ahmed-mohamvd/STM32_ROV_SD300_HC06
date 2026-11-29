@@ -185,14 +185,34 @@ bool Movement_Compute(const ControlCommand_t *command,
     return true;
   }
 
-  outputs->vertical_fl = Movement_PermilleToPwm(
-      (int32_t)command->heave_permille * (int32_t)s_motorSign[0]);
-  outputs->vertical_fr = Movement_PermilleToPwm(
-      (int32_t)command->heave_permille * (int32_t)s_motorSign[1]);
-  outputs->vertical_rl = Movement_PermilleToPwm(
-      (int32_t)command->heave_permille * (int32_t)s_motorSign[2]);
-  outputs->vertical_rr = Movement_PermilleToPwm(
-      (int32_t)command->heave_permille * (int32_t)s_motorSign[3]);
+  /* Heave + pitch: +pitch_permille lifts rear / lowers front (nose-down torque).
+   * Flip APP_PITCH_HOLD_DIRECTION in firmware if the nose fights the wrong way. */
+  {
+    int32_t heave = (int32_t)command->heave_permille;
+    int32_t pitch = (int32_t)command->pitch_permille;
+    int32_t vFl = heave - pitch;
+    int32_t vFr = heave - pitch;
+    int32_t vRl = heave + pitch;
+    int32_t vRr = heave + pitch;
+    int32_t vMax = Movement_Max4Abs(vFl, vFr, vRl, vRr);
+
+    if (vMax > 1000)
+    {
+      vFl = (vFl * 1000) / vMax;
+      vFr = (vFr * 1000) / vMax;
+      vRl = (vRl * 1000) / vMax;
+      vRr = (vRr * 1000) / vMax;
+    }
+
+    outputs->vertical_fl =
+        Movement_PermilleToPwm(vFl * (int32_t)s_motorSign[0]);
+    outputs->vertical_fr =
+        Movement_PermilleToPwm(vFr * (int32_t)s_motorSign[1]);
+    outputs->vertical_rl =
+        Movement_PermilleToPwm(vRl * (int32_t)s_motorSign[2]);
+    outputs->vertical_rr =
+        Movement_PermilleToPwm(vRr * (int32_t)s_motorSign[3]);
+  }
 
   /* Standard four-thruster X mix. Physical directions are verified later. */
   horizontalFl = (int32_t)command->surge_permille +
