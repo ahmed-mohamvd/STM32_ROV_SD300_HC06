@@ -153,7 +153,7 @@
  *                  dtune <hover> <deadband_m> <slew> [margin_m] [iclamp] [izone_m]
  */
 /* Shown by pid / dstat / ver so you can confirm what is flashed. */
-#define APP_FW_VERSION_NAME                     "depthfix2-jlog"
+#define APP_FW_VERSION_NAME                     "depthfix2-jlog2"
 #define APP_DEPTH_HOLD_KP                       2.0f
 #define APP_DEPTH_HOLD_KI                       0.05f
 #define APP_DEPTH_HOLD_KD                       1.5f

@@ -310,6 +310,8 @@ static void StartTelemetryTask(void *argument);
 static void StartSensorTask(void *argument);
 static void StartControlSafetyTask(void *argument);
 static void CommTest_UART_SendText(const uint8_t *data, uint16_t length);
+static void CommTest_UART_SendTextPatient(const uint8_t *data,
+                                          uint16_t length);
 static bool ParseFloatToken(const char *text, float *out_value,
                             const char **end_out);
 static bool ParseTurnCommand(const char *command, const char *name,
@@ -1333,6 +1335,25 @@ static void CommTest_UART_SendText(const uint8_t *data, uint16_t length)
   }
 }
 
+/* Like CommTest_UART_SendText, but waits longer for the TX lock (telemetry can
+ * hold it for most of each 100 ms period at 9600 baud) and scales the
+ * transmit timeout with the length. UART (command) task only: never call it
+ * from the control or sensor tasks. Used for the long DSTAT reply. */
+static void CommTest_UART_SendTextPatient(const uint8_t *data, uint16_t length)
+{
+  if ((data == NULL) || (length == 0U) || (commUartTxMutexHandle == NULL))
+  {
+    return;
+  }
+
+  if (xSemaphoreTake(commUartTxMutexHandle, pdMS_TO_TICKS(250U)) == pdTRUE)
+  {
+    (void)HAL_UART_Transmit(&COMM_UART_HANDLE, (uint8_t *)data, length,
+                            50U + (2U * (uint32_t)length));
+    (void)xSemaphoreGive(commUartTxMutexHandle);
+  }
+}
+
 #if APP_VIDEO_MISSION_ENABLED
 static void VideoMission_Clear(void)
 {
@@ -1800,8 +1821,8 @@ static void SendDepthStatsMessage(void)
   taskEXIT_CRITICAL();
   DepthSensorService_GetStats(&sensor);
 
-  CommTest_UART_SendText((const uint8_t *)s_fwVersionLine,
-                         (uint16_t)(sizeof(s_fwVersionLine) - 1U));
+  CommTest_UART_SendTextPatient((const uint8_t *)s_fwVersionLine,
+                                (uint16_t)(sizeof(s_fwVersionLine) - 1U));
   written = snprintf(
       message, sizeof(message),
       "DSTAT n=%lu err=%lu rec=%lu frz=%lu drop=%lu maxdrop=%lums "
@@ -1825,7 +1846,7 @@ static void SendDepthStatsMessage(void)
     {
       written = (int)sizeof(message) - 1;
     }
-    CommTest_UART_SendText((const uint8_t *)message, (uint16_t)written);
+    CommTest_UART_SendTextPatient((const uint8_t *)message, (uint16_t)written);
   }
 }
 
