@@ -52,6 +52,7 @@ static void DepthController_ResetDynamics(DepthController_t *controller)
   controller->d_permille = 0.0f;
   controller->velocity_mps = 0.0f;
   controller->derivative_initialized = false;
+  controller->last_snapped = false;
 }
 
 bool DepthController_Init(DepthController_t *controller,
@@ -341,6 +342,8 @@ bool DepthController_Update(DepthController_t *controller,
     DepthController_ResetDynamics(controller);
     controller->active = true;
   }
+
+  controller->last_snapped = snapped;
 
   /* ---- Derivative on measurement (filtered), no setpoint kick ---- */
   if (snapped || !controller->derivative_initialized)

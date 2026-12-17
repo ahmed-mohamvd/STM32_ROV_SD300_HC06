@@ -1,6 +1,8 @@
 #include "depth_sensor_service.h"
 
 #include "ms5837_30ba.h"
+#include "app_mode.h"
+#include "raw_stream.h"
 
 #define DEPTH_SAMPLE_PERIOD_MS       100U
 #define DEPTH_SURFACE_SAMPLE_COUNT    32U
@@ -327,6 +329,24 @@ void DepthSensorService_Update(uint32_t now_ms)
       DepthSensorService_NoteError(now_ms, (int32_t)DEPTH_STATUS_I2C_ERROR);
       lastDepthRetryMs = now_ms - DEPTH_RETRY_PERIOD_MS;
     }
+
+#if APP_RAW_STREAM_ENABLED
+    {
+      /* One RD line per read attempt (good or bad) for spike analysis. */
+      RawDepth_t raw;
+      raw.sample_count = g_sample_count;
+      raw.d1 = depthSensor.raw_pressure;
+      raw.d2 = depthSensor.raw_temperature;
+      raw.pressure_pa = (int32_t)(depthSensor.pressure_mbar * 100.0f);
+      raw.temperature_cdeg = (int16_t)(depthSensor.temperature_c * 100.0f);
+      raw.depth_mm = (int32_t)(g_depth_m * 1000.0f);
+      raw.status = (int8_t)g_depth_status;
+      raw.ok = ((depthResult == MS5837_OK) && depthValid) ? 1U : 0U;
+      raw.i2c_errors = (uint16_t)g_i2c_error_count;
+      raw.bus_recovers = (uint16_t)busRecoverCount;
+      RawStream_PushDepth(&raw);
+    }
+#endif
   }
 
   if (depthInitialized &&

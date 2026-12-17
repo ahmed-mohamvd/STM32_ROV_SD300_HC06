@@ -79,6 +79,7 @@ typedef struct
   bool active;
   bool filter_initialized;
   bool derivative_initialized;
+  bool last_snapped;             /* last update snapped filter to raw */
   /* Failsafe (no/bad depth): output ramps to failsafe_permille. */
   bool failsafe_active;
   uint8_t good_sample_count;

@@ -38,12 +38,19 @@ typedef struct
   uint8_t calib_gyro;
   uint8_t calib_accel;
   uint8_t calib_mag;
+  uint8_t calib_raw;   /* CALIB_STAT register as read */
+  /* Compensated sensor data, raw LSB (UNIT_SEL 0): accel 1 m/s^2 = 100,
+   * mag 1 uT = 16, gyro 1 dps = 16. Filled by BNO055_ReadRaw. */
+  int16_t acc_raw[3];
+  int16_t mag_raw[3];
+  int16_t gyr_raw[3];
 } BNO055_t;
 
 BNO055_Status BNO055_Init(BNO055_t *dev, I2C_HandleTypeDef *hi2c, uint8_t addr_7bit);
 /* Preferred: quaternion → Euler (smoother / more accurate than EUL regs). */
 BNO055_Status BNO055_ReadOrientation(BNO055_t *dev);
 BNO055_Status BNO055_ReadCalibration(BNO055_t *dev);
+BNO055_Status BNO055_ReadRaw(BNO055_t *dev);
 
 #ifdef __cplusplus
 }

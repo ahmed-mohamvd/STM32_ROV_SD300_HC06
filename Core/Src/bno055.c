@@ -4,6 +4,7 @@
 #include <stddef.h>
 
 #define BNO055_REG_CHIP_ID      0x00U
+#define BNO055_REG_ACC_DATA     0x08U  /* ACC(6) MAG(6) GYR(6) */
 #define BNO055_REG_QUAT_DATA    0x20U
 #define BNO055_REG_CALIB_STAT   0x35U
 #define BNO055_REG_OPR_MODE     0x3DU
@@ -243,9 +244,37 @@ BNO055_Status BNO055_ReadCalibration(BNO055_t *dev)
     return BNO055_ERR_I2C;
   }
 
+  dev->calib_raw = calib;
   dev->calib_mag = (uint8_t)(calib & 0x03U);
   dev->calib_accel = (uint8_t)((calib >> 2) & 0x03U);
   dev->calib_gyro = (uint8_t)((calib >> 4) & 0x03U);
   dev->calib_sys = (uint8_t)((calib >> 6) & 0x03U);
+  return BNO055_OK;
+}
+
+BNO055_Status BNO055_ReadRaw(BNO055_t *dev)
+{
+  uint8_t raw[18];
+  uint8_t axis;
+
+  if ((dev == NULL) || (dev->hi2c == NULL))
+  {
+    return BNO055_ERR_NULL;
+  }
+
+  if (BNO055_ReadBytes(dev, BNO055_REG_ACC_DATA, raw, sizeof(raw)) != HAL_OK)
+  {
+    return BNO055_ERR_I2C;
+  }
+
+  for (axis = 0U; axis < 3U; ++axis)
+  {
+    dev->acc_raw[axis] = (int16_t)((uint16_t)raw[0U + (2U * axis)] |
+                                   ((uint16_t)raw[1U + (2U * axis)] << 8));
+    dev->mag_raw[axis] = (int16_t)((uint16_t)raw[6U + (2U * axis)] |
+                                   ((uint16_t)raw[7U + (2U * axis)] << 8));
+    dev->gyr_raw[axis] = (int16_t)((uint16_t)raw[12U + (2U * axis)] |
+                                   ((uint16_t)raw[13U + (2U * axis)] << 8));
+  }
   return BNO055_OK;
 }

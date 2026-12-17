@@ -21,6 +21,7 @@
 #include "usart.h"
 
 /* USER CODE BEGIN 0 */
+#include "app_mode.h"
 
 /* USER CODE END 0 */
 
@@ -53,7 +54,15 @@ void MX_USART1_UART_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN USART1_Init 2 */
-
+  /* Baud comes from app_mode.h (Jetson 230400 / HC-06 9600), not CubeMX. */
+  if (huart1.Init.BaudRate != APP_COMM_UART1_BAUD)
+  {
+    huart1.Init.BaudRate = APP_COMM_UART1_BAUD;
+    if (HAL_UART_Init(&huart1) != HAL_OK)
+    {
+      Error_Handler();
+    }
+  }
   /* USER CODE END USART1_Init 2 */
 
 }
@@ -111,6 +120,24 @@ void MX_USART6_UART_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN USART6_Init 2 */
+#if APP_JETSON_LOG_USART6
+  /* JETSON_LOG=1: USART6 is the one-way raw-data line to the Jetson. */
+  huart6.Init.BaudRate = APP_JETSON_LOG_BAUD;
+  if (HAL_UART_Init(&huart6) != HAL_OK)
+  {
+    Error_Handler();
+  }
+#elif !APP_COMM_USE_HC06
+  /* Jetson wired on PA11/PA12 (JETSON_USART6=1): same baud as the USART1 link. */
+  if (huart6.Init.BaudRate != APP_COMM_UART1_BAUD)
+  {
+    huart6.Init.BaudRate = APP_COMM_UART1_BAUD;
+    if (HAL_UART_Init(&huart6) != HAL_OK)
+    {
+      Error_Handler();
+    }
+  }
+#endif
 
   /* USER CODE END USART6_Init 2 */
 

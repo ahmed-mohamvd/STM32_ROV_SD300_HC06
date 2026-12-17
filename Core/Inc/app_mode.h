@@ -13,6 +13,17 @@
 #define APP_SENSOR_TASK_ENABLED        1U
 #define APP_MOTOR_NEUTRAL_TEST         0U
 #define APP_SINGLE_MOTOR_TEST_ENABLED  1U
+/* Bench-only: on boot wait 10 s, then spin M1..M8 forward one at a time
+ * (single-motor-test PWM, 2.5 s each, 2 s gap), then stop. Needs no UART.
+ * OFF in every normal build; enabled only by `make AUTO_MOTOR_TEST=1`. */
+/* Bench-only: also carry the USART1 link over the ST-Link (SEGGER RTT), see
+ * rtt_link.h. OFF in every normal build; enabled only by `make RTT=1`. */
+#ifndef APP_RTT_LINK
+#define APP_RTT_LINK                   0U
+#endif
+#ifndef APP_AUTO_MOTOR_TEST
+#define APP_AUTO_MOTOR_TEST            0U
+#endif
 #define APP_MOTOR_OUTPUTS_ENABLED      1U
 /* Live depth-hold thrust clamp around neutral 1500 us. Hard ceiling is 300 us. */
 #define APP_MOTOR_OUTPUT_LIMIT_US      300U
@@ -82,7 +93,48 @@
 /* Runtime command and telemetry link. 1 selects the sealed-hull HC-06 link on
  * USART1 (PA9/PA10, 9600 baud, 8 data bits + even parity, one stop bit).
  * 0 selects the wired USART6/USB-TTL development link at 115200 8N1. */
+#ifndef APP_COMM_USE_HC06
 #define APP_COMM_USE_HC06              1U
+#endif
+/* USART1 baud. Default 9600 = unchanged HC-06 behaviour (colleague's console
+ * and the Jetson bridge both work). The Jetson raw-logging build passes
+ * -DAPP_COMM_UART1_BAUD=230400U (make -f Makefile.linux JETSON_RAW=1) so the
+ * RD/RI/RP raw sensor stream fits; the HC-06 cannot run at that speed. */
+#ifndef APP_COMM_UART1_BAUD
+#define APP_COMM_UART1_BAUD            9600U
+#endif
+
+/* Raw sensor + depth-PID internals stream (RD / RI / RP lines, raw_stream.h).
+ * Only ADDS output; control behaviour is unchanged. On by default only when
+ * the link is fast enough. Toggle live with RAW ON / RAW OFF. */
+#define APP_RAW_STREAM_ENABLED         1U
+
+/* Jetson recorder build (make -f Makefile.linux JETSON_LOG=1).
+ * Commands + telemetry stay on the HC-06 (USART1, 9600 8E1) exactly as in
+ * the original build. The RD/RI/RP raw stream goes OUT ONLY on USART6
+ * (PA11 TX -> Jetson RX pin 10) at APP_JETSON_LOG_BAUD 8N1, always on. The
+ * Jetson never sends anything; USART6 RX is not used. */
+#ifndef APP_JETSON_LOG_USART6
+#define APP_JETSON_LOG_USART6          1U  /* ON: raw IMU/depth stream to Jetson on PA11 */
+#endif
+#define APP_JETSON_LOG_BAUD            230400U
+
+#if APP_JETSON_LOG_USART6
+#if !APP_COMM_USE_HC06
+#error "JETSON_LOG=1 keeps the HC-06 link: do not combine with JETSON_USART6=1"
+#endif
+#define APP_RAW_STREAM_BAUD            APP_JETSON_LOG_BAUD
+#define APP_RAW_STREAM_DEFAULT_ON      1U
+#else
+#define APP_RAW_STREAM_BAUD            APP_COMM_UART1_BAUD
+#define APP_RAW_STREAM_DEFAULT_ON      ((APP_COMM_UART1_BAUD >= 115200U) ? 1U : 0U)
+#endif
+/* 1 = re-arm UART RX after an overrun/noise error (recommended fix: without it
+ * one UART error can leave the STM32 deaf until reboot). 0 = original
+ * behaviour. Kept 0 so the firmware behaves exactly as before. */
+#ifndef APP_COMM_UART_ERROR_RECOVERY
+#define APP_COMM_UART_ERROR_RECOVERY   0U
+#endif
 
 /* Closed-loop depth hold is requested from the HC-06 console with arm+depth.
  * The PWM clamp above remains the last thrust boundary. */
@@ -101,7 +153,7 @@
  *                  dtune <hover> <deadband_m> <slew> [margin_m] [iclamp] [izone_m]
  */
 /* Shown by pid / dstat / ver so you can confirm what is flashed. */
-#define APP_FW_VERSION_NAME                     "depthfix2"
+#define APP_FW_VERSION_NAME                     "depthfix2-jlog"
 #define APP_DEPTH_HOLD_KP                       2.0f
 #define APP_DEPTH_HOLD_KI                       0.05f
 #define APP_DEPTH_HOLD_KD                       1.5f

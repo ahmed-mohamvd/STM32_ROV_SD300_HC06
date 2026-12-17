@@ -30,6 +30,8 @@ void MX_FREERTOS_Init(void);
 /* USER CODE BEGIN PFP */
 void CommTest_UART_RxCpltCallback(void);
 void CommTest_UART_TxCpltCallback(void);
+void RawStream_UartTxCpltFromISR(void);
+void CommTest_UART_ErrorCallback(void);
 static void ROV_StopMotors(void);
 /* USER CODE END PFP */
 
@@ -199,6 +201,13 @@ void SystemClock_Config(void)
 }
 
 /* USER CODE BEGIN 4 */
+/* The comm link UART: USART1 normally, USART6 in the JETSON_USART6=1 build. */
+#if APP_COMM_USE_HC06
+#define COMM_UART_INSTANCE USART1
+#else
+#define COMM_UART_INSTANCE USART6
+#endif
+
 void HAL_I2C_MemRxCpltCallback(I2C_HandleTypeDef *hi2c)
 {
   MPU6050_DMA_CompleteCallback(&mpu6050, hi2c);
@@ -206,7 +215,7 @@ void HAL_I2C_MemRxCpltCallback(I2C_HandleTypeDef *hi2c)
 
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
-  if (huart->Instance == USART1)
+  if (huart->Instance == COMM_UART_INSTANCE)
   {
     CommTest_UART_RxCpltCallback();
   }
@@ -214,9 +223,26 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 {
-  if (huart->Instance == USART1)
+  if (huart->Instance == COMM_UART_INSTANCE)
   {
     CommTest_UART_TxCpltCallback();
+  }
+#if APP_JETSON_LOG_USART6
+  else if (huart->Instance == USART6)
+  {
+    RawStream_UartTxCpltFromISR();
+  }
+#endif
+}
+
+/* Noise / parity / overrun on the comm UART: the HAL stops interrupt RX after
+ * an overrun and nothing restarted it, so one glitch could leave the STM32
+ * deaf until reboot. Re-arm reception here. */
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == COMM_UART_INSTANCE)
+  {
+    CommTest_UART_ErrorCallback();
   }
 }
 /* USER CODE END 4 */

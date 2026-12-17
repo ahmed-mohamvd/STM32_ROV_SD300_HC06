@@ -37,6 +37,7 @@
 #include "yaw_controller.h"
 #include "pitch_controller.h"
 #include "kalman_1d.h"
+#include "raw_stream.h"
 #include "i2c.h"
 #if APP_USE_BNO055
 #include "bno055.h"
@@ -51,6 +52,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "rtt_link.h"   /* last: may redirect HAL_UART_Transmit* (RTT=1 only) */
 
 /* USER CODE END Includes */
 
@@ -385,6 +387,20 @@ void MX_FREERTOS_Init(void) {
   {
     Error_Handler();
   }
+#if APP_RAW_STREAM_ENABLED
+#if APP_JETSON_LOG_USART6
+  /* Own UART (USART6 -> Jetson), own lock: never waits on the HC-06 link. */
+  {
+    static StaticSemaphore_t rawLogMutexBuf;
+    static StaticSemaphore_t rawLogDoneBuf;
+    RawStream_Init(&huart6, xSemaphoreCreateMutexStatic(&rawLogMutexBuf),
+                   xSemaphoreCreateBinaryStatic(&rawLogDoneBuf));
+  }
+#else
+  RawStream_Init(&COMM_UART_HANDLE, commUartTxMutexHandle,
+                 commUartTxDoneSemaphoreHandle);
+#endif
+#endif
   /* USER CODE END RTOS_SEMAPHORES */
 
   /* USER CODE BEGIN RTOS_TIMERS */
@@ -411,6 +427,9 @@ void MX_FREERTOS_Init(void) {
   {
     Error_Handler();
   }
+#if APP_RTT_LINK
+  RttLink_Init(commUartRxQueueHandle);
+#endif
   /* USER CODE END RTOS_QUEUES */
 
   /* Create the thread(s) */
@@ -660,6 +679,32 @@ void StartUartTask(void *argument)
       {
         CommTest_UART_SendText(pongMessage, sizeof(pongMessage) - 1U);
       }
+#if APP_RAW_STREAM_ENABLED
+      else if ((strcmp(command, "RAW") == 0) ||
+               (strcmp(command, "RAW ON") == 0) ||
+               (strcmp(command, "RAW OFF") == 0))
+      {
+        char rawReply[40];
+        int rawLen;
+
+        if (strcmp(command, "RAW ON") == 0)
+        {
+          RawStream_SetEnabled(true);
+        }
+        else if (strcmp(command, "RAW OFF") == 0)
+        {
+          RawStream_SetEnabled(false);
+        }
+        rawLen = snprintf(rawReply, sizeof(rawReply), "RAW %s dr=%lu ue=%lu\r\n",
+                          RawStream_IsEnabled() ? "ON" : "OFF",
+                          (unsigned long)RawStream_GetDrops(),
+                          (unsigned long)g_comm_uart_error_count);
+        if (rawLen > 0)
+        {
+          CommTest_UART_SendText((const uint8_t *)rawReply, (uint16_t)rawLen);
+        }
+      }
+#endif
       else if (strcmp(command, "SELFTEST") == 0)
       {
         uint8_t failedTest = CommParser_RunSelfTest();
@@ -2819,6 +2864,40 @@ static void StartControlSafetyTask(void *argument)
             {
               controlFault = true;
             }
+#if APP_RAW_STREAM_ENABLED
+            {
+              RawRecord_t rp;
+              rp.type = (uint8_t)RAW_REC_DEPTH_PID;
+              rp.u.pid.setpoint_mm = activeCommand.depth_setpoint_mm;
+              rp.u.pid.raw_mm = telemetry.depth_mm;
+              rp.u.pid.filtered_mm =
+                  (int32_t)(depthController.filtered_depth_m * 1000.0f);
+              rp.u.pid.velocity_mmps =
+                  (int16_t)(depthController.velocity_mps * 1000.0f);
+              rp.u.pid.p = (int16_t)depthController.p_permille;
+              rp.u.pid.i = (int16_t)depthController.integral_permille;
+              rp.u.pid.d = (int16_t)depthController.d_permille;
+              rp.u.pid.out = depthHeavePermille;
+              rp.u.pid.flags = 0U;
+              if (depthController.last_snapped)
+              {
+                rp.u.pid.flags |= RAW_PID_FLAG_SNAPPED;
+              }
+              if (depthController.failsafe_active)
+              {
+                rp.u.pid.flags |= RAW_PID_FLAG_FAILSAFE;
+              }
+              if (depthController.overdepth_active)
+              {
+                rp.u.pid.flags |= RAW_PID_FLAG_OVERDEPTH;
+              }
+              if (controlFault)
+              {
+                rp.u.pid.flags |= RAW_PID_FLAG_REJECTED;
+              }
+              RawStream_Push(&rp);
+            }
+#endif
           }
 
           if (controlFault)
@@ -3709,6 +3788,27 @@ static void StartControlSafetyTask(void *argument)
       motorTestActive = true;
       motorTestEndMs = HAL_GetTick() + SINGLE_MOTOR_TEST_DURATION_MS;
     }
+#if APP_AUTO_MOTOR_TEST
+    {
+      static uint8_t autoMotorIndex = 0U;
+      static uint32_t autoMotorNextMs = 0U;
+
+      if (autoMotorNextMs == 0U)
+      {
+        autoMotorNextMs = HAL_GetTick() + 10000U; /* ESC arm time */
+      }
+      if ((!motorTestActive) && (autoMotorIndex < 8U) &&
+          ((int32_t)(HAL_GetTick() - autoMotorNextMs) >= 0))
+      {
+        motorTestRequest.motor_index = autoMotorIndex;
+        motorTestRequest.direction = 1;
+        motorTestActive = true;
+        motorTestEndMs = HAL_GetTick() + SINGLE_MOTOR_TEST_DURATION_MS;
+        autoMotorNextMs = motorTestEndMs + 2000U;
+        autoMotorIndex++;
+      }
+    }
+#endif
 #endif
 
 #if APP_MOTOR_OUTPUTS_ENABLED
@@ -3792,6 +3892,29 @@ static void Sensor_RecoverI2c1(void)
 
   MX_I2C1_Init();
 }
+
+#if APP_RAW_STREAM_ENABLED && APP_USE_BNO055
+static void Sensor_PushRawImu(uint8_t ok)
+{
+  RawRecord_t record;
+  uint8_t axis;
+
+  record.type = (uint8_t)RAW_REC_IMU;
+  record.u.imu.heading_cdeg =
+      Sensor_DegreesToCentidegrees(Sensor_Heading360ToYaw180(bno055.heading_deg));
+  record.u.imu.roll_cdeg = Sensor_DegreesToCentidegrees(bno055.roll_deg);
+  record.u.imu.pitch_cdeg = Sensor_DegreesToCentidegrees(bno055.pitch_deg);
+  for (axis = 0U; axis < 3U; ++axis)
+  {
+    record.u.imu.acc[axis] = bno055.acc_raw[axis];
+    record.u.imu.gyr[axis] = bno055.gyr_raw[axis];
+    record.u.imu.mag[axis] = bno055.mag_raw[axis];
+  }
+  record.u.imu.calib = bno055.calib_raw;
+  record.u.imu.ok = ok;
+  RawStream_Push(&record);
+}
+#endif
 
 static void StartSensorTask(void *argument)
 {
@@ -3929,10 +4052,26 @@ static void StartSensorTask(void *argument)
         imuDbgAccelYMg = (int16_t)bno055.calib_gyro;
         imuDbgAccelZMg = (int16_t)bno055.calib_accel;
         imuDbgGyroXCdps = (int16_t)bno055.calib_mag;
+#if APP_RAW_STREAM_ENABLED
+        if (RawStream_IsEnabled())
+        {
+          (void)BNO055_ReadRaw(&bno055);
+          Sensor_PushRawImu(1U);
+        }
+#endif
       }
-      else if (magFailCount < 255U)
+      else
       {
-        ++magFailCount;
+        if (magFailCount < 255U)
+        {
+          ++magFailCount;
+        }
+#if APP_RAW_STREAM_ENABLED
+        if (RawStream_IsEnabled())
+        {
+          Sensor_PushRawImu(0U);
+        }
+#endif
       }
     }
 
@@ -4231,6 +4370,19 @@ void CommTest_UART_RxCpltCallback(void)
 
   (void)HAL_UART_Receive_IT(&COMM_UART_HANDLE, &commUartRxByte, 1U);
   portYIELD_FROM_ISR(higherPriorityTaskWoken);
+}
+
+void CommTest_UART_ErrorCallback(void)
+{
+  ++g_comm_uart_error_count;
+#if APP_COMM_UART_ERROR_RECOVERY
+  /* After an overrun the HAL has ended interrupt reception: re-arm it. For
+   * parity/noise/framing errors RX is still running and RxState is busy. */
+  if (COMM_UART_HANDLE.RxState == HAL_UART_STATE_READY)
+  {
+    (void)HAL_UART_Receive_IT(&COMM_UART_HANDLE, &commUartRxByte, 1U);
+  }
+#endif
 }
 
 void CommTest_UART_TxCpltCallback(void)
