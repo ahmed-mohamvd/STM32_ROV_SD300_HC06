@@ -37,10 +37,23 @@ typedef struct
   float depth_m;
 } DepthSensorSnapshot_t;
 
+/* Counters since boot (dstat shows differences since its last clear).
+ * last_error_code: -1 no ACK, -2 PROM, -3 CRC, -4 I2C read/init,
+ * -5 frozen raw pressure, -6 reading out of range, 0 none. */
+typedef struct
+{
+  uint32_t sample_count;
+  uint32_t i2c_error_count;
+  uint32_t bus_recover_count;
+  uint32_t frozen_event_count;
+  int32_t last_error_code;
+} DepthSensorStats_t;
+
 void DepthSensorService_Init(I2C_HandleTypeDef *i2c);
 void DepthSensorService_ResetRetry(uint32_t now_ms);
 void DepthSensorService_Update(uint32_t now_ms);
 void DepthSensorService_GetSnapshot(DepthSensorSnapshot_t *snapshot);
+void DepthSensorService_GetStats(DepthSensorStats_t *stats);
 
 /* Debug/watch symbols kept for ST-LINK live inspection. */
 extern volatile int32_t g_depth_status;

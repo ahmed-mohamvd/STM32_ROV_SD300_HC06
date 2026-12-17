@@ -321,7 +321,22 @@ void Movement_Apply(const MotorOutputs_t *outputs)
   __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, outputs->horizontal_fl);
   __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_4, outputs->horizontal_fr);
   __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, outputs->horizontal_rl);
-  __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, outputs->horizontal_rr);
+  {
+    /* M8 per-motor gain (APP_MOTOR_GAIN_M8_PERCENT in app_mode.h). */
+    int32_t m8Pwm = (int32_t)MOVEMENT_PWM_NEUTRAL +
+        ((((int32_t)outputs->horizontal_rr -
+           (int32_t)MOVEMENT_PWM_NEUTRAL) *
+          (int32_t)APP_MOTOR_GAIN_M8_PERCENT) / 100);
+    if (m8Pwm < 1100)
+    {
+      m8Pwm = 1100;
+    }
+    else if (m8Pwm > 1900)
+    {
+      m8Pwm = 1900;
+    }
+    __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, (uint32_t)m8Pwm);
+  }
 }
 
 bool Movement_StartPwmNeutral(void)

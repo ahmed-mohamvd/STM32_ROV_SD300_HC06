@@ -9,6 +9,11 @@
 #define DEPTH_RETRY_PERIOD_MS       1000U
 #define WATER_DENSITY_KG_M3          997.0f
 #define STANDARD_GRAVITY_M_S2          9.80665f
+/* Raw pressure identical this many reads in a row = frozen sensor. */
+#define DEPTH_FROZEN_SAMPLE_COUNT     10U
+/* Consecutive read/init failures before the I2C3 bus is clocked free. */
+#define DEPTH_BUS_RECOVER_ERRORS       3U
+#define DEPTH_BUS_RECOVER_MIN_GAP_MS 500U
 
 static I2C_HandleTypeDef *depthI2c;
 static MS5837_Device depthSensor;
@@ -21,6 +26,72 @@ static float surfacePressureMbar;
 static uint32_t lastDepthDataMs;
 static uint32_t lastDepthReadMs;
 static uint32_t lastDepthRetryMs;
+static uint32_t lastRawPressure;
+static uint16_t sameRawCount;
+static uint16_t consecutiveErrors;
+static uint32_t lastBusRecoverMs;
+static uint32_t busRecoverCount;
+static uint32_t frozenEventCount;
+static int32_t lastErrorCode;
+
+/* MS5837 on I2C3: PA8 = SCL, PB4 = SDA. Release a slave that holds SDA low
+ * (glitch from motor current) by clocking SCL 9 times + STOP, then re-init. */
+static void DepthSensorService_RecoverBus(void)
+{
+  GPIO_InitTypeDef gpio = {0};
+  uint8_t pulse;
+
+  (void)HAL_I2C_DeInit(depthI2c);
+
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  gpio.Mode = GPIO_MODE_OUTPUT_OD;
+  gpio.Pull = GPIO_PULLUP;
+  gpio.Speed = GPIO_SPEED_FREQ_LOW;
+  gpio.Pin = GPIO_PIN_8;
+  HAL_GPIO_Init(GPIOA, &gpio);
+  gpio.Pin = GPIO_PIN_4;
+  HAL_GPIO_Init(GPIOB, &gpio);
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_4, GPIO_PIN_SET);
+  HAL_Delay(1U);
+
+  for (pulse = 0U; pulse < 9U; ++pulse)
+  {
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_RESET);
+    HAL_Delay(1U);
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_SET);
+    HAL_Delay(1U);
+  }
+
+  /* STOP: SDA low -> high while SCL is high. */
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_4, GPIO_PIN_RESET);
+  HAL_Delay(1U);
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_SET);
+  HAL_Delay(1U);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_4, GPIO_PIN_SET);
+  HAL_Delay(1U);
+
+  MX_I2C3_Init();
+}
+
+/* Count a failure; after a few in a row, free the bus (rate limited). */
+static void DepthSensorService_NoteError(uint32_t now_ms, int32_t code)
+{
+  lastErrorCode = code;
+  if (consecutiveErrors < 0xFFFFU)
+  {
+    ++consecutiveErrors;
+  }
+  if ((consecutiveErrors >= DEPTH_BUS_RECOVER_ERRORS) &&
+      ((now_ms - lastBusRecoverMs) >= DEPTH_BUS_RECOVER_MIN_GAP_MS))
+  {
+    lastBusRecoverMs = now_ms;
+    ++busRecoverCount;
+    consecutiveErrors = 0U;
+    DepthSensorService_RecoverBus();
+  }
+}
 
 volatile int32_t g_depth_status = DEPTH_STATUS_BOOT;
 volatile uint8_t g_sensor_detected = 0U;
@@ -54,6 +125,13 @@ void DepthSensorService_Init(I2C_HandleTypeDef *i2c)
   lastDepthDataMs = 0U;
   lastDepthReadMs = 0U;
   lastDepthRetryMs = 0U;
+  lastRawPressure = 0U;
+  sameRawCount = 0U;
+  consecutiveErrors = 0U;
+  lastBusRecoverMs = 0U;
+  busRecoverCount = 0U;
+  frozenEventCount = 0U;
+  lastErrorCode = 0;
   g_depth_status = DEPTH_STATUS_BOOT;
   DepthSensorService_ClearReadyFlags();
   g_sample_count = 0U;
@@ -96,6 +174,10 @@ void DepthSensorService_Update(uint32_t now_ms)
     {
       g_depth_status = DEPTH_STATUS_NO_ACK;
       DepthSensorService_ClearReadyFlags();
+      ++g_i2c_error_count;
+      DepthSensorService_NoteError(now_ms, (int32_t)DEPTH_STATUS_NO_ACK);
+      /* Retry soon, not after a full second, while underwater. */
+      lastDepthRetryMs = now_ms - DEPTH_RETRY_PERIOD_MS + 200U;
     }
     else
     {
@@ -104,17 +186,30 @@ void DepthSensorService_Update(uint32_t now_ms)
       {
         depthInitialized = true;
         depthValid = false;
-        surfaceSampleCount = 0U;
-        surfacePressureSum = 0.0f;
-        surfacePressureMbar = 0.0f;
         lastDepthDataMs = now_ms;
         lastDepthReadMs = now_ms - DEPTH_SAMPLE_PERIOD_MS;
         g_sensor_detected = 1U;
         g_prom_crc_ok = 1U;
-        g_zero_ready = 0U;
-        g_surface_pressure_mbar = 0.0f;
-        g_depth_m = 0.0f;
-        g_depth_status = DEPTH_STATUS_ZEROING;
+        if (surfaceSampleCount < DEPTH_SURFACE_SAMPLE_COUNT)
+        {
+          /* First boot (or zero never finished): take the surface zero. */
+          surfaceSampleCount = 0U;
+          surfacePressureSum = 0.0f;
+          surfacePressureMbar = 0.0f;
+          g_zero_ready = 0U;
+          g_surface_pressure_mbar = 0.0f;
+          g_depth_m = 0.0f;
+          g_depth_status = DEPTH_STATUS_ZEROING;
+        }
+        else
+        {
+          /* Re-init after an I2C error (maybe underwater): KEEP the original
+           * surface zero. Re-zeroing here made depth read ~0 at depth and the
+           * ROV kept diving. */
+          g_zero_ready = 1U;
+          g_surface_pressure_mbar = surfacePressureMbar;
+          g_depth_status = DEPTH_STATUS_OK;
+        }
       }
       else
       {
@@ -134,6 +229,8 @@ void DepthSensorService_Update(uint32_t now_ms)
           g_depth_status = DEPTH_STATUS_I2C_ERROR;
           ++g_i2c_error_count;
         }
+        DepthSensorService_NoteError(now_ms, g_depth_status);
+        lastDepthRetryMs = now_ms - DEPTH_RETRY_PERIOD_MS + 200U;
       }
     }
   }
@@ -154,10 +251,39 @@ void DepthSensorService_Update(uint32_t now_ms)
       g_temperature_c = temperatureC;
       ++g_sample_count;
 
-      if ((pressureMbar > 100.0f) && (pressureMbar < 35000.0f) &&
+      if (depthSensor.raw_pressure == lastRawPressure)
+      {
+        if (sameRawCount < 0xFFFFU)
+        {
+          ++sameRawCount;
+        }
+      }
+      else
+      {
+        sameRawCount = 0U;
+        lastRawPressure = depthSensor.raw_pressure;
+      }
+
+      if ((sameRawCount + 1U) >= DEPTH_FROZEN_SAMPLE_COUNT)
+      {
+        /* Frozen: same raw ADC value 10 reads in a row. Real water always
+         * shows some noise, so treat it as a dead sensor and re-init. */
+        ++frozenEventCount;
+        sameRawCount = 0U;
+        lastRawPressure = 0U;
+        depthValid = false;
+        depthInitialized = false;
+        depthDetected = false;
+        DepthSensorService_ClearReadyFlags();
+        g_depth_status = DEPTH_STATUS_I2C_ERROR;
+        DepthSensorService_NoteError(now_ms, -5);
+        lastDepthRetryMs = now_ms - DEPTH_RETRY_PERIOD_MS + 200U;
+      }
+      else if ((pressureMbar > 100.0f) && (pressureMbar < 35000.0f) &&
           (temperatureC > -40.0f) && (temperatureC < 100.0f))
       {
         lastDepthDataMs = now_ms;
+        consecutiveErrors = 0U;
 
         if (surfaceSampleCount < DEPTH_SURFACE_SAMPLE_COUNT)
         {
@@ -187,6 +313,7 @@ void DepthSensorService_Update(uint32_t now_ms)
       else
       {
         depthValid = false;
+        DepthSensorService_NoteError(now_ms, -6);
       }
     }
     else
@@ -197,6 +324,7 @@ void DepthSensorService_Update(uint32_t now_ms)
       DepthSensorService_ClearReadyFlags();
       g_depth_status = DEPTH_STATUS_I2C_ERROR;
       ++g_i2c_error_count;
+      DepthSensorService_NoteError(now_ms, (int32_t)DEPTH_STATUS_I2C_ERROR);
       lastDepthRetryMs = now_ms - DEPTH_RETRY_PERIOD_MS;
     }
   }
@@ -240,4 +368,18 @@ void DepthSensorService_GetSnapshot(DepthSensorSnapshot_t *snapshot)
   snapshot->temperature_c = g_temperature_c;
   snapshot->surface_pressure_mbar = g_surface_pressure_mbar;
   snapshot->depth_m = g_depth_m;
+}
+
+void DepthSensorService_GetStats(DepthSensorStats_t *stats)
+{
+  if (stats == NULL)
+  {
+    return;
+  }
+
+  stats->sample_count = g_sample_count;
+  stats->i2c_error_count = g_i2c_error_count;
+  stats->bus_recover_count = busRecoverCount;
+  stats->frozen_event_count = frozenEventCount;
+  stats->last_error_code = lastErrorCode;
 }

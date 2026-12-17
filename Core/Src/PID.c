@@ -118,6 +118,7 @@ void PIDDelayInit (PID_t *pid)
 	pid->d_delay[0] = 0.0;
 	pid->d_delay[1] = 0.0;
 	pid->s_delay = 0.0;
+	pid->s_flag = 1;	/* start "not saturated" so the integral can run */
 }
 
 char PIDIsSaturared (PID_t *pid)

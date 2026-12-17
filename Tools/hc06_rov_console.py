@@ -378,7 +378,10 @@ class RovConsole:
                 self._parse_depth_dbg_line(line)
                 continue
             self.ascii_log.append((time.time(), line))
-            if self.print_ascii:
+            # Replies you asked for are always shown, even with quiet on.
+            if self.print_ascii or line.startswith(
+                ("PID ", "DTUNE", "DSTAT", "FW ")
+            ):
                 print(f"\nSTM32: {line}")
 
     def _parse_motor_line(self, line: str) -> None:
@@ -556,8 +559,24 @@ Commands:
   m1- .. m8-         pulse one motor reverse for mapping check
   s1- .. s8-         reverse one motor sign (m1..m4 vertical, m5..m8 horizontal)
   s1+ .. s8+         restore that motor sign to normal
-  pid                read live depth-hold PID gains (classic floats)
-  pid <kp> <ki> <kd> set classic PID gains (e.g. 0.2 0.0 0.0, max 50)
+  pid                read live depth-hold PID gains + DTUNE values
+  pid <kp> <ki> <kd> set depth PID (default 2.0 0.05 1.5, max 50)
+                     kp: 1.0 = 1 m error -> full 300 us; ki per m*s;
+                     kd per m/s of vertical speed (braking)
+  dtune              read depth hover / deadband / slew / margin / I clamp / I zone
+  dtune <hover> <deadband_m> <slew> [margin_m] [iclamp] [izone_m]
+                     hover permille (-1000..1000, + = push down; 150 = 45 us)
+                     deadband 0..0.5 m, slew 50..20000 permille/s
+                     margin 0.05..2 m: deeper than target+margin = no push-down
+                     iclamp 0..1000 permille, izone 0.02..2 m (integrate only
+                     when closer than this). Default:
+                     dtune 150 0.04 1500 0.3 300 0.3
+  dstat              depth health since last arm / 'dstat clear': samples,
+                     I2C errors, bus recoveries, frozen sensor, dropouts,
+                     longest dropout, failsafe count/time, over-depth cutoffs,
+                     max/min depth, last error code. Run after surfacing.
+  dstat clear        reset those counters
+  ver                show the flashed firmware version
   rise on|off        open-loop: all 4 verticals push ROV UP (lift test)
   dive on|off        open-loop: all 4 verticals push ROV DOWN
   vstop              stop rise/dive open-loop (same as rise off)
@@ -602,6 +621,7 @@ def handle_command(console: RovConsole, line: str) -> str:
         if command == "help":
             print_help()
         elif command == "status":
+            console.send_ascii("VER")
             print(f"Command: {console.get_command()}")
             telemetry = console.latest_telemetry
             if telemetry is None:
@@ -725,7 +745,7 @@ def handle_command(console: RovConsole, line: str) -> str:
                 console.send_ascii("PID")
                 print(
                     "Requested live PID gains; wait for STM32: "
-                    "PID <kp> <ki> <kd> (classic floats)"
+                    "PID <kp> <ki> <kd> then DTUNE h= db= sl="
                 )
             elif len(words) == 4:
                 kp = float(words[1])
@@ -741,6 +761,49 @@ def handle_command(console: RovConsole, line: str) -> str:
                 )
             else:
                 raise ValueError("use 'pid' or 'pid <kp> <ki> <kd>'")
+        elif command == "dtune":
+            if len(words) == 1:
+                console.send_ascii("DTUNE")
+                print(
+                    "Requested depth tuning; wait for STM32: "
+                    "DTUNE h= db= sl= mg= ic= iz="
+                )
+            elif 4 <= len(words) <= 7:
+                values = [float(w) for w in words[1:]]
+                limits = [
+                    ("hover", -1000.0, 1000.0),
+                    ("deadband_m", 0.0, 0.5),
+                    ("slew", 50.0, 20000.0),
+                    ("margin_m", 0.05, 2.0),
+                    ("iclamp", 0.0, 1000.0),
+                    ("izone_m", 0.02, 2.0),
+                ]
+                for value, (name, low, high) in zip(values, limits):
+                    if not low <= value <= high:
+                        raise ValueError(f"{name} must be between {low:g} and {high:g}")
+                text = " ".join(f"{v:.3f}" for v in values)
+                console.send_ascii(f"DTUNE {text}")
+                print(
+                    f"Sent DTUNE {text} — applies live; reverts to app_mode.h "
+                    "on reboot."
+                )
+            else:
+                raise ValueError(
+                    "use 'dtune' or 'dtune <hover> <deadband_m> <slew> "
+                    "[margin_m] [iclamp] [izone_m]'"
+                )
+        elif command == "dstat":
+            if len(words) == 2 and words[1].lower() == "clear":
+                console.send_ascii("DSTAT CLEAR")
+                print("Depth stats cleared on the STM32.")
+            elif len(words) == 1:
+                console.send_ascii("DSTAT")
+                print("Requested depth stats; wait for STM32: FW ... / DSTAT ...")
+            else:
+                raise ValueError("use 'dstat' or 'dstat clear'")
+        elif command == "ver":
+            console.send_ascii("VER")
+            print("Requested firmware version; wait for STM32: FW ...")
         elif command == "rise":
             if len(words) != 2 or words[1].lower() not in ("on", "off"):
                 raise ValueError("use 'rise on' or 'rise off'")
