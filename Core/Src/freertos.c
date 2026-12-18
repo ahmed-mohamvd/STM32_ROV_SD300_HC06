@@ -286,6 +286,11 @@ const osThreadAttr_t uartTask_attributes = {
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN FunctionPrototypes */
 static void StartTelemetryTask(void *argument);
+#if APP_RAW_STREAM_ENABLED
+static bool DescribeCommandFrame(const ControlCommand_t *now, char *text,
+                                 size_t size);
+static const char *ActiveModeName(bool motor_test, bool depth_hold);
+#endif
 static void StartSensorTask(void *argument);
 static void StartControlSafetyTask(void *argument);
 static void CommTest_UART_SendText(const uint8_t *data, uint16_t length);
@@ -542,6 +547,10 @@ void StartUartTask(void *argument)
   bool pidHasValues;
   bool yawPidHasValues;
   float turnDeg = APP_MOTION_TURN_DEFAULT_DEG;
+#if APP_RAW_STREAM_ENABLED
+  RawCommandStatus_t logStatus = RAW_CMD_OK;   /* for the RC log line only */
+  uint32_t logReceivedMs = 0U;
+#endif
 #if APP_SINGLE_MOTOR_TEST_ENABLED
   MotorTestRequest_t motorTestRequest;
 #endif
@@ -578,6 +587,10 @@ void StartUartTask(void *argument)
       parseResult = CommParser_PushByte(&binaryParser, receivedByte,
                                         HAL_GetTick(), &receivedCommand);
       commandIndex = 0U;
+#if APP_RAW_STREAM_ENABLED
+      logStatus = RAW_CMD_OK;
+      logReceivedMs = HAL_GetTick();
+#endif
 
       if (parseResult == COMM_PARSE_COMMAND_READY)
       {
@@ -597,12 +610,18 @@ void StartUartTask(void *argument)
 
         if (!commandInRange)
         {
+#if APP_RAW_STREAM_ENABLED
+          logStatus = RAW_CMD_BAD;
+#endif
           CommTest_UART_SendText(commandRangeError,
                                  sizeof(commandRangeError) - 1U);
         }
         else if (!CommInterface_SetCommand(&receivedCommand,
                                            pdMS_TO_TICKS(10U)))
         {
+#if APP_RAW_STREAM_ENABLED
+          logStatus = RAW_CMD_ERROR;
+#endif
           CommTest_UART_SendText(commandStoreError,
                                  sizeof(commandStoreError) - 1U);
         }
@@ -638,6 +657,32 @@ void StartUartTask(void *argument)
                                sizeof(commandLengthError) - 1U);
       }
 
+#if APP_RAW_STREAM_ENABLED
+      /* Log only; nothing here changes how the command is handled. */
+      if (parseResult == COMM_PARSE_COMMAND_READY)
+      {
+        static char frameText[RAW_CMD_TEXT_SIZE];
+
+        if (logStatus != RAW_CMD_OK)
+        {
+          RawStream_PushCommand("FRAME", logStatus, logReceivedMs);
+        }
+        else if (DescribeCommandFrame(&receivedCommand, frameText,
+                                      sizeof(frameText)))
+        {
+          RawStream_PushCommand(frameText, RAW_CMD_OK, logReceivedMs);
+        }
+      }
+      else if (parseResult == COMM_PARSE_ERROR_CRC)
+      {
+        RawStream_PushCommand("FRAME", RAW_CMD_CRC, logReceivedMs);
+      }
+      else if (parseResult != COMM_PARSE_NONE)
+      {
+        RawStream_PushCommand("FRAME", RAW_CMD_ERROR, logReceivedMs);
+      }
+#endif
+
       continue;
     }
 
@@ -649,6 +694,10 @@ void StartUartTask(void *argument)
     if (receivedByte == '\n')
     {
       command[commandIndex] = '\0';
+#if APP_RAW_STREAM_ENABLED
+      logStatus = RAW_CMD_OK;
+      logReceivedMs = HAL_GetTick();
+#endif
 
       if (strcmp(command, "PING") == 0)
       {
@@ -748,6 +797,9 @@ void StartUartTask(void *argument)
       {
         CommTest_UART_SendText(bootloaderMessage,
                                sizeof(bootloaderMessage) - 1U);
+#if APP_RAW_STREAM_ENABLED
+        RawStream_PushCommand(command, RAW_CMD_OK, logReceivedMs);
+#endif
         osDelay(100U);
         ROV_EnterSystemBootloader();
       }
@@ -766,6 +818,9 @@ void StartUartTask(void *argument)
         }
         else
         {
+#if APP_RAW_STREAM_ENABLED
+          logStatus = RAW_CMD_BUSY;
+#endif
           CommTest_UART_SendText(motorTestBusyMessage,
                                  sizeof(motorTestBusyMessage) - 1U);
         }
@@ -789,6 +844,9 @@ void StartUartTask(void *argument)
         }
         else
         {
+#if APP_RAW_STREAM_ENABLED
+          logStatus = RAW_CMD_UNKNOWN;
+#endif
           CommTest_UART_SendText(errorMessage, sizeof(errorMessage) - 1U);
         }
       }
@@ -808,12 +866,18 @@ void StartUartTask(void *argument)
                  (pidTuneRequest.ki > DEPTH_PID_GAIN_MAX) ||
                  (pidTuneRequest.kd > DEPTH_PID_GAIN_MAX))
         {
+#if APP_RAW_STREAM_ENABLED
+          logStatus = RAW_CMD_BAD;
+#endif
           CommTest_UART_SendText(pidBadMessage, sizeof(pidBadMessage) - 1U);
         }
         else if ((pidTuneQueueHandle == NULL) ||
                  (xQueueOverwrite(pidTuneQueueHandle,
                                   &pidTuneRequest) != pdPASS))
         {
+#if APP_RAW_STREAM_ENABLED
+          logStatus = RAW_CMD_BUSY;
+#endif
           CommTest_UART_SendText(pidBusyMessage, sizeof(pidBusyMessage) - 1U);
         }
         else
@@ -949,6 +1013,9 @@ void StartUartTask(void *argument)
             (videoTimeS < APP_VIDEO_MIN_LEG_S) ||
             (videoTimeS > APP_VIDEO_MAX_LEG_S))
         {
+#if APP_RAW_STREAM_ENABLED
+          logStatus = RAW_CMD_BAD;
+#endif
           CommTest_UART_SendText(videoBadMessage,
                                  sizeof(videoBadMessage) - 1U);
         }
@@ -999,6 +1066,9 @@ void StartUartTask(void *argument)
              (float)APP_VIDEO_HC_MAX_YAW_PERMILLE) ||
             (videoYawSpeed == 0.0f))
         {
+#if APP_RAW_STREAM_ENABLED
+          logStatus = RAW_CMD_BAD;
+#endif
           CommTest_UART_SendText(videoBadMessage,
                                  sizeof(videoBadMessage) - 1U);
         }
@@ -1176,6 +1246,9 @@ void StartUartTask(void *argument)
                  (pidTuneRequest.ki > DEPTH_PID_GAIN_MAX) ||
                  (pidTuneRequest.kd > DEPTH_PID_GAIN_MAX))
         {
+#if APP_RAW_STREAM_ENABLED
+          logStatus = RAW_CMD_BAD;
+#endif
           CommTest_UART_SendText(yawPidBadMessage,
                                  sizeof(yawPidBadMessage) - 1U);
         }
@@ -1183,6 +1256,9 @@ void StartUartTask(void *argument)
                  (xQueueOverwrite(yawPidTuneQueueHandle,
                                   &pidTuneRequest) != pdPASS))
         {
+#if APP_RAW_STREAM_ENABLED
+          logStatus = RAW_CMD_BUSY;
+#endif
           CommTest_UART_SendText(yawPidBusyMessage,
                                  sizeof(yawPidBusyMessage) - 1U);
         }
@@ -1213,6 +1289,9 @@ void StartUartTask(void *argument)
                  (pidTuneRequest.ki > DEPTH_PID_GAIN_MAX) ||
                  (pidTuneRequest.kd > DEPTH_PID_GAIN_MAX))
         {
+#if APP_RAW_STREAM_ENABLED
+          logStatus = RAW_CMD_BAD;
+#endif
           CommTest_UART_SendText(pitchPidBadMessage,
                                  sizeof(pitchPidBadMessage) - 1U);
         }
@@ -1220,6 +1299,9 @@ void StartUartTask(void *argument)
                  (xQueueOverwrite(pitchPidTuneQueueHandle,
                                   &pidTuneRequest) != pdPASS))
         {
+#if APP_RAW_STREAM_ENABLED
+          logStatus = RAW_CMD_BUSY;
+#endif
           CommTest_UART_SendText(pitchPidBusyMessage,
                                  sizeof(pitchPidBusyMessage) - 1U);
         }
@@ -1235,9 +1317,18 @@ void StartUartTask(void *argument)
 #endif
       else if (commandIndex > 0U)
       {
+#if APP_RAW_STREAM_ENABLED
+        logStatus = RAW_CMD_UNKNOWN;
+#endif
         CommTest_UART_SendText(errorMessage, sizeof(errorMessage) - 1U);
       }
 
+#if APP_RAW_STREAM_ENABLED
+      if (commandIndex > 0U)
+      {
+        RawStream_PushCommand(command, logStatus, logReceivedMs);
+      }
+#endif
       commandIndex = 0U;
     }
     else if (commandIndex < (sizeof(command) - 1U))
@@ -2073,6 +2164,139 @@ static size_t BuildYawDbgLine(char *buffer)
   return index;
 }
 
+#if APP_RAW_STREAM_ENABLED
+/* Log only: turns a binary COMMAND frame into readable text, but only for what
+ * changed since the previous frame. Returns false when nothing changed. */
+static bool DescribeCommandFrame(const ControlCommand_t *now, char *text,
+                                 size_t size)
+{
+  static ControlCommand_t last;
+  static bool haveLast = false;
+  const uint16_t changed = haveLast ?
+      (uint16_t)(now->control_flags ^ last.control_flags) : 0xFFFFU;
+  const bool holdOn =
+      (now->control_flags & COMM_COMMAND_DEPTH_HOLD_ENABLE) != 0U;
+  size_t n = 0U;
+  const char *parts[6];
+  uint8_t count = 0U;
+  uint8_t k;
+  static char depthText[16];
+
+  if (!haveLast)
+  {
+    parts[count++] = "CONNECT";
+  }
+  if ((changed & COMM_COMMAND_EMERGENCY_STOP) != 0U)
+  {
+    parts[count++] =
+        ((now->control_flags & COMM_COMMAND_EMERGENCY_STOP) != 0U) ?
+            "ESTOP" : "CLEAR";
+  }
+  if ((changed & COMM_COMMAND_ARM_REQUEST) != 0U)
+  {
+    parts[count++] =
+        ((now->control_flags & COMM_COMMAND_ARM_REQUEST) != 0U) ?
+            "ARM" : "DISARM";
+  }
+  if (holdOn && (((changed & COMM_COMMAND_DEPTH_HOLD_ENABLE) != 0U) ||
+                 (now->depth_setpoint_mm != last.depth_setpoint_mm)))
+  {
+    int32_t mm = now->depth_setpoint_mm;
+    size_t d = 0U;
+    uint32_t frac;
+
+    (void)memcpy(depthText, "DEPTH ", 6U);
+    d = 6U;
+    if ((mm < 0) || (mm > 99999))
+    {
+      depthText[d++] = '?';
+    }
+    else
+    {
+      d = AppendUnsigned(depthText, d, (uint32_t)mm / 1000U);
+      frac = (uint32_t)mm % 1000U;
+      depthText[d++] = '.';
+      depthText[d++] = (char)('0' + (frac / 100U));
+      depthText[d++] = (char)('0' + ((frac / 10U) % 10U));
+      depthText[d++] = (char)('0' + (frac % 10U));
+    }
+    depthText[d] = '\0';
+    parts[count++] = depthText;
+  }
+  else if ((!holdOn) && ((changed & COMM_COMMAND_DEPTH_HOLD_ENABLE) != 0U))
+  {
+    parts[count++] = "HOLD OFF";
+  }
+  if (haveLast && ((now->surge_permille != last.surge_permille) ||
+                   (now->sway_permille != last.sway_permille) ||
+                   (now->heave_permille != last.heave_permille) ||
+                   (now->yaw_permille != last.yaw_permille)))
+  {
+    parts[count++] = "AXES";
+  }
+
+  last = *now;
+  haveLast = true;
+  for (k = 0U; k < count; ++k)
+  {
+    const char *s = parts[k];
+    if ((k != 0U) && (n < (size - 1U)))
+    {
+      text[n++] = '+';
+    }
+    while ((*s != '\0') && (n < (size - 1U)))
+    {
+      text[n++] = *s++;
+    }
+  }
+  text[n] = '\0';
+  return count != 0U;
+}
+
+/* Log only: readable name of what is driving the motors right now. */
+static const char *ActiveModeName(bool motor_test, bool depth_hold)
+{
+  static const char *const motionNames[] = {
+    "idle", "fwd", "back", "turn", "strafe_left", "strafe_right", "cruise",
+    "cruise_back", "yawhold", "open_yaw", "pitchhold"
+  };
+  static const char *const videoNames[] = {
+    "idle", "video_dive", "video_out", "video_turn180", "video_return",
+    "video_hardturn", "video_settle", "video_delay"
+  };
+  const int8_t vertical = verticalForceMode;
+#if APP_MOTION_MODES_ENABLED
+  const uint8_t motion = motionMode;
+#else
+  const uint8_t motion = 0U;
+#endif
+#if APP_VIDEO_MISSION_ENABLED
+  const uint8_t video = videoPhase;
+#else
+  const uint8_t video = 0U;
+#endif
+
+  if (vertical != 0)
+  {
+    return (vertical > 0) ? "rise" : "dive";
+  }
+  if (motor_test)
+  {
+    return "motortest";
+  }
+  if ((video != 0U) && (video < (sizeof(videoNames) / sizeof(videoNames[0]))))
+  {
+    return videoNames[video];
+  }
+  if ((motion != 0U) &&
+      (motion < (sizeof(motionNames) / sizeof(motionNames[0]))))
+  {
+    return motionNames[motion];
+  }
+  return depth_hold ? "depthhold" : "idle";
+}
+#endif
+
 /* "MOT p1,..,p8 m=<motion> v=<vertical>\r\n" for the PC GUI. */
 static size_t BuildMotorLine(char *buffer)
 {
@@ -2368,7 +2592,7 @@ static void StartControlSafetyTask(void *argument)
   uint32_t motorTestEndMs = 0U;
 #endif
   TickType_t lastWakeTime;
-  bool linkOk;
+  bool linkOk = false;
   bool failsafeActive;
   bool commandSafe;
   bool controlFault;
@@ -3678,6 +3902,55 @@ static void StartControlSafetyTask(void *argument)
 #endif
     PublishMotorSnapshot(&motorOutputs);
     Movement_Apply(&motorOutputs);
+#if APP_RAW_STREAM_ENABLED
+    /* 10 Hz log record, queued without blocking after the PWM is applied. */
+    {
+      static uint32_t lastMotorLogMs = 0U;
+
+      if ((HAL_GetTick() - lastMotorLogMs) >= 100U)
+      {
+        RawRecord_t rm;
+#if APP_SINGLE_MOTOR_TEST_ENABLED
+        const bool motorTest = motorTestActive;
+#else
+        const bool motorTest = false;
+#endif
+        const uint16_t flags = activeCommand.control_flags;
+
+        lastMotorLogMs = HAL_GetTick();
+        rm.type = (uint8_t)RAW_REC_MOTORS;
+        rm.u.motors.mode = ActiveModeName(motorTest, depthHoldActive);
+        rm.u.motors.pwm[0] = motorOutputs.vertical_fl;
+        rm.u.motors.pwm[1] = motorOutputs.vertical_fr;
+        rm.u.motors.pwm[2] = motorOutputs.vertical_rl;
+        rm.u.motors.pwm[3] = motorOutputs.vertical_rr;
+        rm.u.motors.pwm[4] = motorOutputs.horizontal_fl;
+        rm.u.motors.pwm[5] = motorOutputs.horizontal_fr;
+        rm.u.motors.pwm[6] = motorOutputs.horizontal_rl;
+        rm.u.motors.pwm[7] = motorOutputs.horizontal_rr;
+        if (verticalForceMode != 0)
+        {
+          rm.u.motors.heave = (int16_t)((verticalForceMode > 0) ?
+              (-1000 * APP_DEPTH_HOLD_HEAVE_DIRECTION) :
+              (1000 * APP_DEPTH_HOLD_HEAVE_DIRECTION));
+        }
+        else
+        {
+          rm.u.motors.heave = (commandSafe && (!motorTest)) ?
+              activeCommand.heave_permille : 0;
+        }
+        rm.u.motors.armed =
+            (commandSafe && ((flags & COMM_COMMAND_ARM_REQUEST) != 0U)) ?
+                1U : 0U;
+        rm.u.motors.estop =
+            (emergencyStopLatched ||
+             ((flags & COMM_COMMAND_EMERGENCY_STOP) != 0U)) ? 1U : 0U;
+        rm.u.motors.link = linkOk ? 1U : 0U;
+        rm.u.motors.hold = depthHoldActive ? 1U : 0U;
+        RawStream_Push(&rm);
+      }
+    }
+#endif
 #elif APP_MOTOR_NEUTRAL_TEST
     Movement_SetNeutral(&motorOutputs);
 #if APP_SINGLE_MOTOR_TEST_ENABLED

@@ -149,7 +149,7 @@
  * Tune live with: pid 0.2 0.0 0.0  (floats, max 50)
  */
 /* Shown by pid / dstat / ver so you can confirm what is flashed. */
-#define APP_FW_VERSION_NAME                     "olddepth-jlog"
+#define APP_FW_VERSION_NAME                     "olddepth-jlog2"
 #define APP_DEPTH_HOLD_KP                       0.2f
 #define APP_DEPTH_HOLD_KI                       0.0f
 #define APP_DEPTH_HOLD_KD                       0.0f

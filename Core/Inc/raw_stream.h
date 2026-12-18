@@ -24,6 +24,17 @@
  *      velocity mm/s, P/I/D terms permille, output permille (after slew),
  *      flags: bit0 snapped-to-raw (jump >= MEASUREMENT_JUMP_M), bit1 failsafe,
  *      bit2 over-depth cutoff, bit3 update rejected (bad input).
+ *   RC t st cmd
+ *      Command received from the laptop. t = receive time. st = ok, bad (value
+ *      out of range), busy, unknown, crc, err. cmd = the text with every space
+ *      or comma replaced by '_'. The laptop repeats its binary COMMAND frame
+ *      all the time, so a frame is logged only when its content changes:
+ *      CONNECT, ESTOP, CLEAR, ARM, DISARM, DEPTH_<m>, HOLD_OFF, AXES joined
+ *      with '+'.
+ *   RM t arm es lk mode hold m1..m8 hv
+ *      10 Hz motor state: armed, emergency stop, command link ok, active mode
+ *      name, depth hold active, commanded PWM us (m8 before its ESC gain, same
+ *      as the MOT line), vertical command permille (+ = dive direction as in u).
  *
  * ASCII control: "RAW ON" / "RAW OFF" / "RAW" (reply: "RAW ON|OFF dr=<n>").
  */
@@ -38,7 +49,9 @@ typedef enum
 {
   RAW_REC_DEPTH = 1,
   RAW_REC_IMU = 2,
-  RAW_REC_DEPTH_PID = 3
+  RAW_REC_DEPTH_PID = 3,
+  RAW_REC_COMMAND = 4,
+  RAW_REC_MOTORS = 5
 } RawRecordType_t;
 
 typedef struct
@@ -80,6 +93,35 @@ typedef struct
   uint8_t flags;
 } RawDepthPid_t;
 
+#define RAW_CMD_TEXT_SIZE       41U   /* 40 characters + NUL */
+
+typedef enum
+{
+  RAW_CMD_OK = 0,
+  RAW_CMD_BAD,
+  RAW_CMD_BUSY,
+  RAW_CMD_UNKNOWN,
+  RAW_CMD_CRC,
+  RAW_CMD_ERROR
+} RawCommandStatus_t;
+
+typedef struct
+{
+  uint8_t status;                 /* RawCommandStatus_t */
+  char text[RAW_CMD_TEXT_SIZE];
+} RawCommand_t;
+
+typedef struct
+{
+  const char *mode;               /* must point to a string constant */
+  uint16_t pwm[8];
+  int16_t heave;
+  uint8_t armed;
+  uint8_t estop;
+  uint8_t link;
+  uint8_t hold;
+} RawMotors_t;
+
 typedef struct
 {
   uint8_t type;
@@ -89,6 +131,8 @@ typedef struct
     RawDepth_t depth;
     RawImu_t imu;
     RawDepthPid_t pid;
+    RawCommand_t cmd;
+    RawMotors_t motors;
   } u;
 } RawRecord_t;
 
@@ -108,6 +152,9 @@ uint32_t RawStream_GetDrops(void);
 /* Never blocks; safe from any task (not from ISRs). */
 void RawStream_Push(RawRecord_t *record);
 void RawStream_PushDepth(const RawDepth_t *depth);
+/* Logs one received command (copied and sanitised here). One caller task only. */
+void RawStream_PushCommand(const char *text, RawCommandStatus_t status,
+                           uint32_t received_ms);
 
 /* JETSON_LOG=1 build only: call from HAL_UART_TxCpltCallback for USART6. */
 void RawStream_UartTxCpltFromISR(void);

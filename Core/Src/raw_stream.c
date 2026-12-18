@@ -11,7 +11,7 @@
 #define RAW_QUEUE_LENGTH      48U
 #define RAW_TASK_STACK_WORDS 320U
 #define RAW_TX_BUFFER_SIZE   384U
-#define RAW_LINE_MAX         128U
+#define RAW_LINE_MAX         160U
 #define RAW_MUTEX_WAIT_MS    100U
 
 volatile uint32_t g_comm_uart_error_count = 0U;
@@ -138,6 +138,48 @@ static size_t Raw_Format(char *buf, const RawRecord_t *r)
       i = Raw_KU(buf, i, "fl", r->u.pid.flags);
       break;
 
+    case RAW_REC_COMMAND:
+    {
+      static const char *const statusNames[] = {
+        "ok", "bad", "busy", "unknown", "crc", "err"
+      };
+      uint8_t status = r->u.cmd.status;
+
+      if (status > (uint8_t)RAW_CMD_ERROR)
+      {
+        status = (uint8_t)RAW_CMD_ERROR;
+      }
+      i = Raw_PutStr(buf, i, "RC");
+      i = Raw_KU(buf, i, "t", r->t_ms);
+      i = Raw_PutStr(buf, i, " st=");
+      i = Raw_PutStr(buf, i, statusNames[status]);
+      i = Raw_PutStr(buf, i, " cmd=");
+      i = Raw_PutStr(buf, i, r->u.cmd.text);
+      break;
+    }
+
+    case RAW_REC_MOTORS:
+    {
+      char key[3] = {'m', '1', '\0'};
+      uint8_t motor;
+
+      i = Raw_PutStr(buf, i, "RM");
+      i = Raw_KU(buf, i, "t", r->t_ms);
+      i = Raw_KU(buf, i, "arm", r->u.motors.armed);
+      i = Raw_KU(buf, i, "es", r->u.motors.estop);
+      i = Raw_KU(buf, i, "lk", r->u.motors.link);
+      i = Raw_PutStr(buf, i, " mode=");
+      i = Raw_PutStr(buf, i, r->u.motors.mode);
+      i = Raw_KU(buf, i, "hold", r->u.motors.hold);
+      for (motor = 0U; motor < 8U; ++motor)
+      {
+        key[1] = (char)('1' + motor);
+        i = Raw_KU(buf, i, key, r->u.motors.pwm[motor]);
+      }
+      i = Raw_KI(buf, i, "hv", r->u.motors.heave);
+      break;
+    }
+
     default:
       return 0U;
   }
@@ -240,18 +282,53 @@ uint32_t RawStream_GetDrops(void)
   return rawDrops;
 }
 
-void RawStream_Push(RawRecord_t *record)
+static void Raw_Enqueue(const RawRecord_t *record)
 {
   if ((rawQueue == NULL) || (record == NULL) || (!rawEnabled))
   {
     return;
   }
 
-  record->t_ms = HAL_GetTick();
   if (xQueueSend(rawQueue, record, 0U) != pdPASS)
   {
     rawDrops += 1U;
   }
+}
+
+void RawStream_Push(RawRecord_t *record)
+{
+  if (record == NULL)
+  {
+    return;
+  }
+
+  record->t_ms = HAL_GetTick();
+  Raw_Enqueue(record);
+}
+
+void RawStream_PushCommand(const char *text, RawCommandStatus_t status,
+                           uint32_t received_ms)
+{
+  /* static: keeps the small uartTask stack free (single caller task). */
+  static RawRecord_t record;
+  size_t i;
+  char ch;
+
+  if (text == NULL)
+  {
+    return;
+  }
+  record.type = (uint8_t)RAW_REC_COMMAND;
+  record.t_ms = received_ms;
+  record.u.cmd.status = (uint8_t)status;
+  for (i = 0U; (i < (RAW_CMD_TEXT_SIZE - 1U)) && (text[i] != '\0'); ++i)
+  {
+    ch = text[i];
+    record.u.cmd.text[i] =
+        ((ch > ' ') && (ch <= '~') && (ch != ',') && (ch != '"')) ? ch : '_';
+  }
+  record.u.cmd.text[i] = '\0';
+  Raw_Enqueue(&record);
 }
 
 void RawStream_UartTxCpltFromISR(void)
