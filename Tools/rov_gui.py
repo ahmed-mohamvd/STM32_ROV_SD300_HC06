@@ -48,6 +48,7 @@ class GuiState:
         self.signs = list(DEFAULT_SIGNS)
         self.ascii_cursor = 0.0
         self.last_motion_cmd = ""
+        console.on_notice = self._append
 
     def _append(self, text: str) -> None:
         with self.log_lock:
@@ -72,10 +73,16 @@ class GuiState:
         word = line.split()[0].lower()
         if word in ("up", "quit", "exit"):
             return f"'{word}' is only available in the terminal console."
+        if word == "estop":
+            # Take effect now, even if another command is still blocked on I/O.
+            self.console.latch_estop()
         buffer = io.StringIO()
         with self.lock:
             with contextlib.redirect_stdout(buffer):
-                rc.handle_command(self.console, line)
+                try:
+                    rc.handle_command(self.console, line)
+                except Exception as error:
+                    print(f"COMMAND FAILED ({line}): {error}")
             if word in ("left", "right", "yaw180", "forward", "fwd", "backward",
                         "back", "strafe", "cruise", "cruiseback", "startvideo",
                         "video", "starsvideo", "videohardcoded", "video_hardcoded",
@@ -87,6 +94,48 @@ class GuiState:
                 if out.strip():
                     self._append(out)
         return buffer.getvalue().strip()
+
+    def estop_confirmed(self) -> bool:
+        """The ROV itself reports E-Stop: link up but failsafe active."""
+        telemetry = self.console.latest_telemetry
+        return (
+            telemetry is not None
+            and time.time() - telemetry.received_at < 1.5
+            and telemetry.status_flags & 0b110 == 0b110  # LINK_OK + FAILSAFE
+        )
+
+    def alert(self) -> str:
+        """Text for the red banner, or an empty string."""
+        console = self.console
+        now = time.time()
+        telemetry = console.latest_telemetry
+        estop = console.get_command().emergency_stop
+        parts = []
+        if console.io_down:
+            parts.append(
+                "BLUETOOTH DOWN: commands are NOT reaching the ROV. Reconnecting..."
+            )
+        elif telemetry is None:
+            if now - console.started_at > 3.0:
+                parts.append("NO TELEMETRY: the ROV is not answering.")
+        elif now - telemetry.received_at > rc.TELEMETRY_STALE_S:
+            parts.append(
+                "LINK LOST: no telemetry for "
+                f"{now - telemetry.received_at:.0f} s. Commands may not arrive."
+            )
+        if (
+            estop
+            and telemetry is not None
+            and now - console.estop_at > 1.5
+            and not self.estop_confirmed()
+        ):
+            parts.append(
+                "E-STOP NOT CONFIRMED: the ROV may still be running. "
+                "Use the kill switch."
+            )
+        if console.rebooted and estop:
+            parts.append("ROV RESTARTED: E-STOP set. Press Clear E-Stop, then ARM.")
+        return " ".join(parts)
 
     def snapshot(self, since: int) -> dict:
         console = self.console
@@ -115,6 +164,8 @@ class GuiState:
             }
         return {
             "running": console.running.is_set(),
+            "alert": self.alert(),
+            "estop_confirmed": self.estop_confirmed(),
             "telemetry": tel,
             "command": {
                 "armed": command.armed,
@@ -233,9 +284,12 @@ def main() -> int:
         print()
     finally:
         server.server_close()
-        console.stop()
+        delivered = console.stop()
         uart.close()
-        print("Emergency Stop sent. Bye.")
+        if delivered:
+            print("Emergency Stop sent. Bye.")
+        else:
+            print("WARNING: Emergency Stop could NOT be sent. Use the kill switch.")
     return 0
 
 

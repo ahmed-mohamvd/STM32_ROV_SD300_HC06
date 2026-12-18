@@ -53,6 +53,18 @@ STATUS_NAMES = {
 }
 
 
+# Telemetry older than this means the link cannot be trusted.
+TELEMETRY_STALE_S = 2.0
+# Telemetry uptime lagging the host clock by more than this, for this long,
+# means the STM32 restarted (short lags are only Bluetooth buffering).
+REBOOT_TOLERANCE_S = 3.0
+REOPEN_PERIOD_S = 1.0
+
+
+class LinkDownError(Exception):
+    """A command could not be delivered to the ROV."""
+
+
 @dataclass(frozen=True)
 class CommandState:
     armed: bool = False
@@ -231,6 +243,23 @@ class RovConsole:
                 "m4",
             ]
         )
+        # Bluetooth link supervision (see _service_link).
+        self.on_notice = print
+        self.started_at = time.time()
+        self.estop_at = self.started_at
+        self.io_down = False
+        self.io_error = ""
+        self.needs_reopen = False
+        self.write_failures = 0
+        self.last_reopen = 0.0
+        # While True, "armed + depth hold" frames are withheld until telemetry
+        # proves the ROV did not restart during the outage.
+        self.resync = False
+        self.rebooted = False
+        self.boot_epoch: float | None = None
+        self.epoch_mismatch_since: float | None = None
+        self.pending_stops: list[str] = []
+        self.rx_lock = threading.Lock()
         self.stopped = False
         self.reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
         self.sender_thread = threading.Thread(target=self._sender_loop, daemon=True)
@@ -261,14 +290,15 @@ class RovConsole:
         self.reader_thread.start()
         self.sender_thread.start()
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
+        """Send Emergency Stop and close. False if it could not be sent."""
         if self.stopped:
-            return
+            return True
         self.stopped = True
-        with self.state_lock:
-            self.command = CommandState(emergency_stop=True)
+        self.latch_estop()
+        delivered = False
         for _ in range(3):
-            self._send_current_command()
+            delivered = self._send_current_command() or delivered
             time.sleep(0.05)
         self.running.clear()
         self.reader_thread.join(timeout=1.0)
@@ -279,6 +309,20 @@ class RovConsole:
         self.yaw_dbg_log.close()
         self.depth_dbg_log.flush()
         self.depth_dbg_log.close()
+        return delivered
+
+    def latch_estop(self) -> None:
+        """Set E-Stop in the repeated command state. Never blocks on I/O."""
+        self.estop_at = time.time()
+        self.update_command(
+            emergency_stop=True,
+            armed=False,
+            depth_hold=False,
+            surge=0,
+            sway=0,
+            heave=0,
+            yaw=0,
+        )
 
     def update_command(self, **changes: object) -> None:
         with self.state_lock:
@@ -288,36 +332,182 @@ class RovConsole:
         with self.state_lock:
             return self.command
 
+    def block_reason(self) -> str | None:
+        """Why commands that start something must be refused, or None."""
+        if self.io_down:
+            return "Bluetooth link is down"
+        if self.resync:
+            return "no fresh telemetry from the ROV"
+        return None
+
+    def _mark_down(self, error: object) -> None:
+        self.io_error = str(error)
+        self.resync = True
+        if not self.io_down:
+            self.io_down = True
+            self.on_notice(
+                f"BLUETOOTH DOWN: {error}. Commands are NOT reaching the ROV. "
+                "Reconnecting..."
+            )
+
+    def _write_locked(self, data: bytes) -> bool:
+        """Write with tx_lock held. Records link up/down; never raises."""
+        try:
+            count = self.uart.write(data)
+            if count is not None and count != len(data):
+                raise serial.SerialTimeoutException("short write")
+        except (serial.SerialException, OSError, TypeError, AttributeError) as error:
+            self.write_failures += 1
+            if (
+                not isinstance(error, serial.SerialTimeoutException)
+                or self.write_failures >= 3
+            ):
+                self.needs_reopen = True
+            self._mark_down(error)
+            return False
+        self.write_failures = 0
+        if self.io_down and not self.needs_reopen:
+            self.io_down = False
+            self.io_error = ""
+            self.on_notice("Bluetooth link is back.")
+        return True
+
+    def _flush_stops_locked(self) -> bool:
+        while self.pending_stops:
+            if not self._write_locked((self.pending_stops[0] + "\n").encode("ascii")):
+                return False
+            self.pending_stops.pop(0)
+        return True
+
     def send_ascii(self, command: str) -> None:
         with self.tx_lock:
-            self.uart.write((command.strip() + "\n").encode("ascii"))
-            self.uart.flush()
+            if (
+                self.io_down
+                or not self._flush_stops_locked()
+                or not self._write_locked((command.strip() + "\n").encode("ascii"))
+            ):
+                raise LinkDownError(self.io_error or "Bluetooth link is down")
 
-    def _send_current_command(self) -> None:
+    def send_stop(self, *commands: str) -> bool:
+        """Send stop lines now, or queue them for when the link returns."""
+        with self.tx_lock:
+            for command in commands:
+                if command not in self.pending_stops:
+                    self.pending_stops.append(command)
+            return not self.io_down and self._flush_stops_locked()
+
+    def _reopen(self) -> bool:
+        """Close and reopen the COM port (sender thread only)."""
+        self.last_reopen = time.monotonic()
+        got_rx = self.rx_lock.acquire(timeout=2.0)
+        try:
+            with self.tx_lock:
+                try:
+                    self.uart.close()
+                except Exception:  # a dead port may fail to close
+                    pass
+                try:
+                    self.uart.open()
+                except (serial.SerialException, OSError) as error:
+                    self.io_error = str(error)
+                    return False
+                self.needs_reopen = False
+                self.write_failures = 0
+                return True
+        finally:
+            if got_rx:
+                self.rx_lock.release()
+
+    def _service_link(self) -> None:
+        """One sender tick: recover the link if needed, then send the state."""
+        telemetry = self.latest_telemetry
+        if (
+            telemetry is not None
+            and time.time() - telemetry.received_at > TELEMETRY_STALE_S
+        ):
+            self.resync = True
+        if self.needs_reopen:
+            if time.monotonic() - self.last_reopen < REOPEN_PERIOD_S:
+                return
+            if not self._reopen():
+                return
+        with self.tx_lock:
+            if not self._flush_stops_locked():
+                return
+        state = self.get_command()
+        if self.resync and state.armed and state.depth_hold:
+            # The ROV keeps a running mission by itself, so waiting is safe;
+            # re-arming a freshly restarted ROV is not.
+            if self.io_down:
+                with self.tx_lock:
+                    self._write_locked(b"PING\n")
+            return
+        self._send_current_command()
+
+    def _check_reboot(self, telemetry: Telemetry) -> None:
+        """Clear resync, or set E-Stop if the STM32 restarted."""
+        previous = self.latest_telemetry
+        epoch = telemetry.received_at - telemetry.uptime_ms / 1000.0
+        if previous is None or self.boot_epoch is None:
+            self.boot_epoch = epoch
+            self.resync = False
+            return
+        rebooted = telemetry.uptime_ms < previous.uptime_ms
+        if not rebooted and epoch - self.boot_epoch > REBOOT_TOLERANCE_S:
+            if self.epoch_mismatch_since is None:
+                self.epoch_mismatch_since = telemetry.received_at
+            if telemetry.received_at - self.epoch_mismatch_since < REBOOT_TOLERANCE_S:
+                self.resync = True
+                return
+            rebooted = True
+        self.epoch_mismatch_since = None
+        self.boot_epoch = epoch
+        if rebooted:
+            self.latch_estop()
+            self.rebooted = True
+            self.on_notice(
+                "ROV RESTARTED: E-STOP set, so it does not move by itself. "
+                "PID and other live settings are back to defaults."
+            )
+        self.resync = False
+
+    def _send_current_command(self) -> bool:
         with self.state_lock:
             state = self.command
             sequence = self.sequence
             self.sequence = (self.sequence + 1) & 0xFF
         frame = build_command_frame(state, sequence)
         with self.tx_lock:
-            self.uart.write(frame)
+            return self._write_locked(frame)
 
     def _sender_loop(self) -> None:
         next_send = time.monotonic()
         while self.running.is_set():
-            self._send_current_command()
-            next_send += 0.10
+            try:
+                self._service_link()
+            except Exception as error:  # this thread must never die
+                self.on_notice(f"Sender error (continuing): {error!r}")
+            # Do not send a burst to catch up after an outage.
+            next_send = max(next_send + 0.10, time.monotonic())
             time.sleep(max(0.0, next_send - time.monotonic()))
+            if self.io_down:
+                time.sleep(0.10)
 
     def _reader_loop(self) -> None:
         buffer = bytearray()
         while self.running.is_set():
+            if self.needs_reopen:
+                buffer.clear()
+                time.sleep(0.05)
+                continue
             try:
-                chunk = self.uart.read(max(1, self.uart.in_waiting))
-            except serial.SerialException as error:
-                print(f"\nBluetooth receive error: {error}")
-                self.running.clear()
-                return
+                with self.rx_lock:
+                    chunk = self.uart.read(max(1, self.uart.in_waiting))
+            except Exception as error:  # the sender thread reopens the port
+                if self.running.is_set():
+                    self.needs_reopen = True
+                    self._mark_down(error)
+                continue
             if not chunk:
                 continue
             buffer.extend(chunk)
@@ -489,6 +679,7 @@ class RovConsole:
             pass
 
     def _handle_telemetry(self, telemetry: Telemetry) -> None:
+        self._check_reboot(telemetry)
         self.latest_telemetry = telemetry
         names = status_text(telemetry.status_flags)
         depth_dbg = self.depth_dbg
@@ -547,7 +738,7 @@ Commands:
   ping               test the HC-06 link
   clear              clear Emergency Stop, remaining disarmed
   arm                request arm (needed before depth hold can move thrusters)
-  disarm             clear arm and motion commands
+  disarm             disarm, turn depth hold off and stop rise/dive
   estop              Emergency Stop and neutral commands
   depth <metres>     set depth target and enable depth hold on vertical motors
   hold on|off        enable/disable depth hold
@@ -612,10 +803,33 @@ Commands:
     )
 
 
+STOP_WORDS = {
+    "help", "status", "watch", "quiet", "logs", "disarm", "estop", "vstop",
+    "mstop", "neutral", "up", "quit", "exit",
+}
+
+
+def print_stop_result(sent: bool, text: str) -> None:
+    if sent:
+        print(text)
+    else:
+        print(
+            "NOT SENT YET: Bluetooth is down. The stop will be sent when the link "
+            "returns. The ROV may still be running: use the kill switch."
+        )
+
+
 def handle_command(console: RovConsole, line: str) -> str:
     """Run one console/GUI command line. Returns "quit" to end the session."""
     words = line.split()
     command = words[0].lower()
+
+    # Never queue something that starts motion while the link is uncertain.
+    is_stop = command in STOP_WORDS or (len(words) == 2 and words[1].lower() == "off")
+    reason = console.block_reason()
+    if reason and not is_stop:
+        print(f"NOT SENT ({line}): {reason}.")
+        return "ok"
 
     try:
         if command == "help":
@@ -670,7 +884,10 @@ def handle_command(console: RovConsole, line: str) -> str:
         elif command == "ping":
             console.send_ascii("PING")
         elif command == "clear":
-            console.update_command(emergency_stop=False, armed=False)
+            console.update_command(
+                emergency_stop=False, armed=False, depth_hold=False
+            )
+            console.rebooted = False
             print("Emergency Stop cleared; ROV remains disarmed.")
         elif command == "arm":
             state = console.get_command()
@@ -684,25 +901,25 @@ def handle_command(console: RovConsole, line: str) -> str:
                 )
         elif command == "disarm":
             console.update_command(
-                armed=False, surge=0, sway=0, heave=0, yaw=0
+                armed=False, depth_hold=False, surge=0, sway=0, heave=0, yaw=0
+            )
+            print_stop_result(
+                console.send_stop("VSTOP"),
+                "Disarmed: depth hold off, rise/dive stopped.",
             )
         elif command == "estop":
-            console.send_ascii("VSTOP")
-            console.send_ascii("MSTOP")
-            console.update_command(
-                emergency_stop=True,
-                armed=False,
-                depth_hold=False,
-                surge=0,
-                sway=0,
-                heave=0,
-                yaw=0,
+            # State first: the sender repeats it even if these lines fail.
+            console.latch_estop()
+            print_stop_result(
+                console.send_stop("VSTOP", "MSTOP"),
+                "Emergency Stop sent (VSTOP+MSTOP).",
             )
-            print("Emergency Stop sent (VSTOP+MSTOP).")
         elif command == "depth" and len(words) == 2:
             depth_m = float(words[1])
             if not 0.0 <= depth_m <= 5.0:
                 raise ValueError("depth must be between 0.0 and 5.0 metres")
+            # Rise/dive overrides depth hold in the firmware: cancel it first.
+            console.send_ascii("VSTOP")
             console.update_command(
                 depth_mm=round(depth_m * 1000.0), depth_hold=True
             )
@@ -710,6 +927,8 @@ def handle_command(console: RovConsole, line: str) -> str:
         elif command == "hold" and len(words) == 2:
             if words[1].lower() not in ("on", "off"):
                 raise ValueError("use 'hold on' or 'hold off'")
+            if words[1].lower() == "on":
+                console.send_ascii("VSTOP")
             console.update_command(depth_hold=words[1].lower() == "on")
         elif command in ("surge", "sway", "heave", "yaw") and len(words) == 2:
             console.update_command(**{command: bounded_axis(words[1])})
@@ -817,8 +1036,9 @@ def handle_command(console: RovConsole, line: str) -> str:
                     "Watch if the ROV actually lifts. 'rise off' or 'estop' to stop."
                 )
             else:
-                console.send_ascii("VSTOP")
-                print("RISE/DIVE stopped (VSTOP).")
+                print_stop_result(
+                    console.send_stop("VSTOP"), "RISE/DIVE stopped (VSTOP)."
+                )
         elif command == "dive":
             if len(words) != 2 or words[1].lower() not in ("on", "off"):
                 raise ValueError("use 'dive on' or 'dive off'")
@@ -832,11 +1052,13 @@ def handle_command(console: RovConsole, line: str) -> str:
                     "'dive off' or 'estop' to stop."
                 )
             else:
-                console.send_ascii("VSTOP")
-                print("RISE/DIVE stopped (VSTOP).")
+                print_stop_result(
+                    console.send_stop("VSTOP"), "RISE/DIVE stopped (VSTOP)."
+                )
         elif command == "vstop":
-            console.send_ascii("VSTOP")
-            print("RISE/DIVE stopped (VSTOP).")
+            print_stop_result(
+                console.send_stop("VSTOP"), "RISE/DIVE stopped (VSTOP)."
+            )
         elif command in ("forward", "fwd"):
             if len(words) != 2 or words[1].lower() not in ("on", "off"):
                 raise ValueError("use 'forward on' or 'forward off'")
@@ -851,8 +1073,9 @@ def handle_command(console: RovConsole, line: str) -> str:
                         "Use 'cruise on' for a straight line with yaw PID."
                     )
             else:
-                console.send_ascii("MSTOP")
-                print("Motion stopped (MSTOP).")
+                print_stop_result(
+                    console.send_stop("MSTOP"), "Motion stopped (MSTOP)."
+                )
         elif command in ("backward", "back"):
             if len(words) != 2 or words[1].lower() not in ("on", "off"):
                 raise ValueError("use 'backward on' or 'backward off'")
@@ -867,8 +1090,9 @@ def handle_command(console: RovConsole, line: str) -> str:
                         "Use 'cruiseback on' for a straight line with yaw PID."
                     )
             else:
-                console.send_ascii("MSTOP")
-                print("Motion stopped (MSTOP).")
+                print_stop_result(
+                    console.send_stop("MSTOP"), "Motion stopped (MSTOP)."
+                )
         elif command == "cruise":
             if len(words) != 2 or words[1].lower() not in ("on", "off"):
                 raise ValueError("use 'cruise on' or 'cruise off'")
@@ -884,8 +1108,9 @@ def handle_command(console: RovConsole, line: str) -> str:
                         "'cruise off' / mstop to stop. Needs YAW_VALID."
                     )
             else:
-                console.send_ascii("MSTOP")
-                print("Motion stopped (MSTOP).")
+                print_stop_result(
+                    console.send_stop("MSTOP"), "Motion stopped (MSTOP)."
+                )
         elif command == "cruiseback":
             if len(words) != 2 or words[1].lower() not in ("on", "off"):
                 raise ValueError("use 'cruiseback on' or 'cruiseback off'")
@@ -900,8 +1125,9 @@ def handle_command(console: RovConsole, line: str) -> str:
                         "'cruiseback off' / mstop to stop. Needs YAW_VALID."
                     )
             else:
-                console.send_ascii("MSTOP")
-                print("Motion stopped (MSTOP).")
+                print_stop_result(
+                    console.send_stop("MSTOP"), "Motion stopped (MSTOP)."
+                )
         elif command in ("startvideo", "video", "starsvideo"):
             if len(words) != 3:
                 raise ValueError(
@@ -918,10 +1144,10 @@ def handle_command(console: RovConsole, line: str) -> str:
             if state.emergency_stop or (not state.armed):
                 print("Run 'clear' then 'arm' before startvideo.")
             else:
+                console.send_ascii(f"STARTVIDEO {depth_m:g} {time_s:g}")
                 console.update_command(
                     depth_mm=round(depth_m * 1000.0), depth_hold=True
                 )
-                console.send_ascii(f"STARTVIDEO {depth_m:g} {time_s:g}")
                 print(
                     f"STARTVIDEO depth={depth_m:.3f} m  leg={time_s:g} s — "
                     "dive → latch IMU yaw → cruise out → IMU 180° → cruise back. "
@@ -957,12 +1183,12 @@ def handle_command(console: RovConsole, line: str) -> str:
             if state.emergency_stop or (not state.armed):
                 print("Run 'clear' then 'arm' before videohardcoded.")
             else:
-                console.update_command(
-                    depth_mm=round(depth_m * 1000.0), depth_hold=True
-                )
                 console.send_ascii(
                     f"VIDEOHC {depth_m:g} {leg_s:g} {turn_s:g} "
                     f"{yaw_speed:g} {settle_s:g}"
+                )
+                console.update_command(
+                    depth_mm=round(depth_m * 1000.0), depth_hold=True
                 )
                 print(
                     f"VIDEOHC depth={depth_m:.3f} m  leg={leg_s:g} s  "
@@ -988,8 +1214,9 @@ def handle_command(console: RovConsole, line: str) -> str:
                         "'yawhold off' / mstop to stop. Needs YAW_VALID."
                     )
             else:
-                console.send_ascii("MSTOP")
-                print("Motion stopped (MSTOP).")
+                print_stop_result(
+                    console.send_stop("MSTOP"), "Motion stopped (MSTOP)."
+                )
         elif command in ("pitchhold", "pitch"):
             if len(words) != 2 or words[1].lower() not in ("on", "off"):
                 raise ValueError("use 'pitchhold on' or 'pitchhold off'")
@@ -1006,8 +1233,9 @@ def handle_command(console: RovConsole, line: str) -> str:
                         "'pitchhold off' / mstop to stop. Needs ATTITUDE_VALID."
                     )
             else:
-                console.send_ascii("MSTOP")
-                print("Motion stopped (MSTOP).")
+                print_stop_result(
+                    console.send_stop("MSTOP"), "Motion stopped (MSTOP)."
+                )
         elif command == "yaw180":
             state = console.get_command()
             if state.emergency_stop or (not state.armed):
@@ -1040,8 +1268,9 @@ def handle_command(console: RovConsole, line: str) -> str:
                 raise ValueError("use 'strafe left', 'strafe right' or 'strafe off'")
             side = words[1].lower()
             if side == "off":
-                console.send_ascii("MSTOP")
-                print("Motion stopped (MSTOP).")
+                print_stop_result(
+                    console.send_stop("MSTOP"), "Motion stopped (MSTOP)."
+                )
             else:
                 state = console.get_command()
                 if state.emergency_stop or (not state.armed):
@@ -1066,8 +1295,9 @@ def handle_command(console: RovConsole, line: str) -> str:
                 "nose fights the wrong way when you tip it."
             )
         elif command == "mstop":
-            console.send_ascii("MSTOP")
-            print("Motion stopped (MSTOP).")
+            print_stop_result(
+                console.send_stop("MSTOP"), "Motion stopped (MSTOP)."
+            )
         elif command == "yawpid":
             if len(words) == 1:
                 console.send_ascii("YAWPID")
@@ -1120,6 +1350,8 @@ def handle_command(console: RovConsole, line: str) -> str:
             print("Unknown command. Type 'help'.")
     except ValueError as error:
         print(f"Invalid value: {error}")
+    except LinkDownError as error:
+        print(f"NOT SENT ({line}): {error}.")
     return "ok"
 
 
@@ -1174,9 +1406,14 @@ def main() -> int:
     except (KeyboardInterrupt, EOFError):
         print()
     finally:
-        console.stop()
+        delivered = console.stop()
         uart.close()
-        print("Emergency Stop sent. Logs saved:")
+        print(
+            "Emergency Stop sent. Logs saved:"
+            if delivered
+            else "WARNING: Emergency Stop could NOT be sent. Use the kill switch. "
+            "Logs saved:"
+        )
         print(f"  {log_path.resolve()}")
         print(f"  {console.yaw_dbg_log_path.resolve()}")
         print(f"  {console.depth_dbg_log_path.resolve()}")

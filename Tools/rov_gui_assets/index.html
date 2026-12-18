@@ -29,6 +29,9 @@
   .card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 1px;
              color: var(--dim); margin: 0 0 10px; font-weight: 600; }
 
+  #alert { display: none; position: sticky; top: 0; z-index: 50; padding: 12px 18px;
+           background: #c4122b; color: #fff; font-size: 17px; font-weight: 700; text-align: center; }
+
   /* robot view */
   #robotWrap { position: relative; width: 100%; max-width: 620px; margin: 0 auto;
                aspect-ratio: 764 / 1024; border-radius: 10px; overflow: hidden;
@@ -102,6 +105,7 @@
   <span class="spacer"></span>
   <button class="estop" onclick="send('estop')">EMERGENCY STOP</button>
 </header>
+<div id="alert" role="alert"></div>
 
 <main>
   <section>
@@ -195,6 +199,22 @@
         <input type="number" id="depthIn" value="0.30" min="0" max="5" step="0.05"> m
         <button class="go" onclick="send('depth '+val('depthIn'))">Hold depth</button>
         <button onclick="send('hold off')">Hold off</button>
+      </div>
+      <div class="row">
+        <span class="lbl">Depth PID</span>
+        kp <input type="number" id="kpIn" value="0.2" min="0" max="50" step="0.05">
+        ki <input type="number" id="kiIn" value="0" min="0" max="50" step="0.01">
+        kd <input type="number" id="kdIn" value="0" min="0" max="50" step="0.05">
+        <button onclick="send('pid')">Read</button>
+        <button class="go" onclick="setPid()">Set</button>
+        <span class="lbl" id="pidNow">ROV: not read yet</span>
+      </div>
+      <div class="row">
+        <span class="lbl">Check</span>
+        <button onclick="send('dstat')">DSTAT</button>
+        <button onclick="send('dstat clear')">DSTAT clear</button>
+        <button onclick="send('ver')">Version</button>
+        <button onclick="send('ping')">Ping</button>
       </div>
       <div class="row">
         <span class="lbl">Vertical</span>
@@ -354,6 +374,11 @@ function deriveMode(s) {
   return { active, big, sub: sub.join(' | ') };
 }
 
+function showAlert(text) {
+  $('alert').textContent = text || '';
+  $('alert').style.display = text ? 'block' : 'none';
+}
+
 function render(s) {
   lastState = s;
   const t = s.telemetry;
@@ -363,8 +388,10 @@ function render(s) {
   pLink.className = 'pill ' + (!t ? '' : (fresh ? 'on' : 'warn'));
   $('pArm').textContent = s.command.armed ? 'ARMED' : 'DISARMED';
   $('pArm').className = 'pill ' + (s.command.armed ? 'on' : '');
-  $('pEstop').textContent = s.command.estop ? 'E-STOP ACTIVE' : 'E-STOP CLEAR';
-  $('pEstop').className = 'pill ' + (s.command.estop ? 'bad' : 'on');
+  $('pEstop').textContent = !s.command.estop ? 'E-STOP CLEAR'
+    : (s.estop_confirmed ? 'E-STOP ACTIVE' : 'E-STOP NOT CONFIRMED');
+  $('pEstop').className = 'pill ' + (!s.command.estop ? 'on' : (s.estop_confirmed ? 'bad' : 'warn'));
+  showAlert(s.alert);
 
   if (t) {
     $('rDepth').textContent = f(t.depth_m, 3);
@@ -442,6 +469,8 @@ function render(s) {
       const d = document.createElement('div');
       d.className = e.text.startsWith('>>') ? 'in' : (e.text.startsWith('STM32') ? 'st' : '');
       d.textContent = e.text;
+      const pid = /^STM32: PID (\S+) (\S+) (\S+)$/.exec(e.text);
+      if (pid) $('pidNow').textContent = 'ROV: ' + pid.slice(1).join(' / ');
       box.appendChild(d);
     });
     while (box.childNodes.length > 200) box.removeChild(box.firstChild);
@@ -457,6 +486,7 @@ async function poll() {
   } catch (e) {
     $('pLink').textContent = 'GUI SERVER OFFLINE';
     $('pLink').className = 'pill bad';
+    showAlert('GUI PROGRAM STOPPED: buttons do nothing. Restart it, or use the kill switch.');
   }
   setTimeout(poll, 200);
 }
@@ -466,6 +496,11 @@ async function send(line) {
     await fetch('/api/cmd', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                               body: JSON.stringify({ line }) });
   } catch (e) { /* shown by poll() */ }
+}
+function setPid() {
+  const g = ['kpIn', 'kiIn', 'kdIn'].map(id => $(id).value.trim());
+  if (g.some(v => v === '')) { alert('Fill in kp, ki and kd first.'); return; }
+  send('pid ' + g.join(' '));
 }
 function sendBox() {
   const el = $('cmdIn');
