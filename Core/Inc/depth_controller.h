@@ -5,90 +5,65 @@
 extern "C" {
 #endif
 
+#include "PID.h"
 #include "kalman_1d.h"
 #include <stdbool.h>
 #include <stdint.h>
 
-/*
- * Depth-hold PID (positional form, own implementation).
- *
- * Output unit is heave permille: 1000 = full vertical thrust = 300 us from
- * 1500 (Movement maps +-1000 to 1200..1800 us). Positive = dive when
- * heave_direction = +1.
- *
- *   u = hover_bias + P + I + D
- *   P = 1000 * kp * e                  e = setpoint - depth [m] (deadband
- *                                      subtracted, continuous)
- *   I = sum(1000 * ki * e_raw * dt)    only while |e| < integral_zone_m,
- *                                      clamped to +-integral_limit_permille,
- *                                      frozen when u saturates the same way
- *   D = -1000 * kd * v_filt            v = d(filtered depth)/dt [m/s]
- *                                      (on measurement: no setpoint kick)
- *
- * So kp = 2.0 means 0.5 m error -> 1000 permille (full 300 us).
- */
 typedef struct
 {
-  float kp;                      /* per metre of error            */
-  float ki;                      /* per metre-second              */
-  float kd;                      /* per metre/second of velocity  */
-  float kn;                      /* derivative filter (rad/s)     */
-  float sample_time_s;           /* nominal dt (first sample)     */
+  /* Classic PID gains (same meaning as bare-metal PIDGainInit / PIDGainSet). */
+  float kp;
+  float ki;
+  float kd;
+  float ke;
+  float ku;
+  float sat;
+  float kn;
+  float sample_time_s;
   float minimum_setpoint_m;
   float maximum_setpoint_m;
   float minimum_measurement_m;
   float maximum_measurement_m;
-  float measurement_filter_tau_s;  /* LPF when Kalman disabled */
-  /* Output slew limit (permille per second), applied always. */
+  float measurement_filter_tau_s;
   float maximum_output_rate_per_s;
-  /* |error| inside this band contributes no P (integral/D keep running). */
+  /* |setpoint - filtered depth| below this is treated as zero error. */
   float error_deadband_m;
   /* |raw - filtered| above this snaps the filter to the raw depth. */
   float measurement_jump_m;
-  /* Constant feed-forward (permille). + = dive with heave_direction +1.
-   * Floating hull: positive so it does not pop up when on target. */
+  /* Extra PWM us after PID when diving (strong for floating hull). */
+  float pwm_boost_us;
+  /* Extra PWM us when rising (can be milder if positively buoyant). */
+  float rise_boost_us;
+  /* Final PWM magnitude clamp around neutral (bare-metal used 300). */
+  float pwm_limit_us;
+  /* On-target heave bias only (permille). +dive / -rise with HEAVE_DIRECTION=+1. */
   float hover_bias_permille;
-  /* Max |I| contribution (permille). */
-  float integral_limit_permille;
-  /* Max |output| (permille), 1000 = full 300 us. */
-  float output_limit_permille;
-  /* Integrate only while |error| is below this (m). */
-  float integral_zone_m;
-  /* Deeper than setpoint + margin -> no push-down at all (m). */
-  float overdepth_margin_m;
-  /* Deeper than this -> forced rise (m). */
-  float absolute_max_depth_m;
-  /* Output when depth is missing/bad, before heave_direction
-   * (negative = rise). Never pushes down. */
-  float failsafe_permille;
-  /* Good samples in a row needed to leave failsafe. */
-  uint8_t resume_good_samples;
   int8_t heave_direction;
 } DepthControllerConfig_t;
 
 typedef struct
 {
   DepthControllerConfig_t config;
+  PID_t pid;
+  float err_depth;
+  float out_depth;
   float filtered_depth_m;
-  float previous_depth_m;
-  float velocity_mps;            /* filtered d(depth)/dt */
-  float integral_permille;
-  float p_permille;
-  float d_permille;
-  float output_permille;         /* after slew, sign incl. heave_direction */
+  float output_permille;
   bool active;
   bool filter_initialized;
-  bool derivative_initialized;
-  bool last_snapped;             /* last update snapped filter to raw */
-  /* Failsafe (no/bad depth): output ramps to failsafe_permille. */
-  bool failsafe_active;
-  uint8_t good_sample_count;
-  /* Over-depth cutoff currently limiting the output. */
-  bool overdepth_active;
-  /* Edge counters for dstat (control task reads and clears). */
-  uint32_t overdepth_events;
-  uint32_t failsafe_events;
   Kalman1D_t depth_kalman;
+  /* Logging / dstat only (Jetson RP lines). They never feed the output. */
+  float prev_filtered_depth_m;
+  float velocity_mps;            /* d(filtered depth)/dt, + = going deeper */
+  float p_permille;              /* RP "P": PID part in us (out_depth * 2) */
+  float integral_permille;       /* RP "I": dive/rise boost applied in us */
+  float d_permille;              /* RP "D": always 0 in the old logic */
+  bool last_snapped;             /* last update snapped filter to raw */
+  bool failsafe_active;          /* set by freertos.c while depth is stale */
+  bool overdepth_active;         /* always false (no overdepth rule here) */
+  uint32_t overdepth_events;     /* always 0 */
+  uint32_t failsafe_events;      /* stale-depth episodes (freertos.c) */
 } DepthController_t;
 
 bool DepthController_Init(DepthController_t *controller,
@@ -101,31 +76,12 @@ void DepthController_GetPidGains(const DepthController_t *controller,
                                  float *kp,
                                  float *ki,
                                  float *kd);
-/* Live tuning: hover bias permille (-1000..1000), deadband m (0..0.5),
- * slew permille/s (50..20000). */
-bool DepthController_SetTuning(DepthController_t *controller,
-                               float hover_bias_permille,
-                               float deadband_m,
-                               float slew_per_s);
-/* Live tuning: over-depth margin m (0.05..2), integral clamp permille
- * (0..1000), integral zone m (0.02..2). */
-bool DepthController_SetSafetyTuning(DepthController_t *controller,
-                                     float overdepth_margin_m,
-                                     float integral_limit_permille,
-                                     float integral_zone_m);
 void DepthController_Disable(DepthController_t *controller);
 bool DepthController_Update(DepthController_t *controller,
                             float setpoint_m,
                             float measured_depth_m,
                             float dt_s,
                             int16_t *heave_permille);
-/* No valid/fresh depth: enter failsafe. Output ramps (slew) to
- * failsafe_permille (a small RISE, never push-down) so the buoyant hull
- * surfaces. Hold stays latched; after resume_good_samples good samples in a
- * row the PID restarts with a cleared integral. */
-void DepthController_Fallback(DepthController_t *controller,
-                              float dt_s,
-                              int16_t *heave_permille);
 
 uint8_t DepthController_RunSelfTest(void);
 

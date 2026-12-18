@@ -143,50 +143,38 @@
  * Bluetooth drops (expected underwater). Clear only on disarm/estop/sensor fault. */
 #define APP_DEPTH_HOLD_SURVIVES_LINK_LOSS       1U
 /*
- * Depth-hold PID (depth_controller.c). Output in heave permille:
- * 1000 = full vertical thrust = 300 us from 1500 (range stays 1200-1800).
- *   u = HOVER_BIAS + 1000*KP*e + I + D,   e = target - depth [m]
- *   KP 2.0  -> 0.5 m error gives full 300 us
- *   KI      -> per metre-second (learns the buoyancy offset), |I| <= limit
- *   KD      -> per m/s of measured vertical speed (brakes, no setpoint kick)
- * Tune live with:  pid <kp> <ki> <kd>    (floats, max 50)
- *                  dtune <hover> <deadband_m> <slew> [margin_m] [iclamp] [izone_m]
+ * Classic depth PID (same units as bare-metal PIDGainInit):
+ *   PIDGainInit(ts, sat=1, ke=1, ku=100, kp, ki, kd, kn=10)
+ * then u_us = out*2 +/- boost, clamp +/-pwm_limit.
+ * Tune live with: pid 0.2 0.0 0.0  (floats, max 50)
  */
 /* Shown by pid / dstat / ver so you can confirm what is flashed. */
-#define APP_FW_VERSION_NAME                     "depthfix2-jlog2"
-#define APP_DEPTH_HOLD_KP                       2.0f
-#define APP_DEPTH_HOLD_KI                       0.05f
-#define APP_DEPTH_HOLD_KD                       1.5f
-/* Derivative low-pass (rad/s). 10 = ~0.1 s on the 10 Hz depth samples. */
+#define APP_FW_VERSION_NAME                     "olddepth-jlog"
+#define APP_DEPTH_HOLD_KP                       0.2f
+#define APP_DEPTH_HOLD_KI                       0.0f
+#define APP_DEPTH_HOLD_KD                       0.0f
+#define APP_DEPTH_HOLD_KE                       1.0f
+#define APP_DEPTH_HOLD_KU                     100.0f
+#define APP_DEPTH_HOLD_SAT                      1.0f
 #define APP_DEPTH_HOLD_KN                      10.0f
-/* Nominal depth sample period (MS5837 read every 100 ms). */
-#define APP_DEPTH_HOLD_SAMPLE_TIME_S            0.10f
+#define APP_DEPTH_HOLD_SAMPLE_TIME_S            0.02f
+/* New floating hull: dive needs real thrust (buoyancy fights descent).
+ * Old heavy hull used weak dive + strong rise + upward hover bias. */
+#define APP_DEPTH_HOLD_PWM_BOOST_US           140.0f
+/* Rise boost can stay milder — positive buoyancy helps go up. */
+#define APP_DEPTH_HOLD_RISE_BOOST_US           80.0f
+#define APP_DEPTH_HOLD_PWM_LIMIT_US           300.0f
 /*
- * Constant feed-forward (permille), always added. Sign with HEAVE_DIRECTION=+1:
- *   positive = push DOWN (floating hull - keeps it under)
- *   negative = push UP   (heavy hull)
- * 150 = 45 us. Integral adds the rest of what the hull really needs.
+ * Hover bias only applied when depth error is inside the deadband.
+ * Sign with HEAVE_DIRECTION=+1:
+ *   negative = upward bias (old heavy ROV)
+ *   positive = downward / dive bias (floating ROV — stay submerged)
+ *   0        = no constant bias
  */
-#define APP_DEPTH_HOLD_HOVER_BIAS_PERMILLE    (150)
-/* Max integral contribution (permille). Small: the integral is only a trim;
- * a big wound-up integral is what drove the ROV to the pool bottom. */
-#define APP_DEPTH_HOLD_INTEGRAL_LIMIT_PERMILLE  300.0f
-/* Integrate only while |error| is smaller than this (m). */
-#define APP_DEPTH_HOLD_INTEGRAL_ZONE_M          0.30f
-/* Deeper than target + this (m): no push-down at all until back inside. */
-#define APP_DEPTH_HOLD_OVERDEPTH_MARGIN_M       0.30f
-/* Deeper than this (m) whatever the target: forced rise. */
-#define APP_DEPTH_HOLD_ABSOLUTE_MAX_DEPTH_M     2.0f
-/* Output while depth is missing / frozen / bad (permille, before heave
- * direction). Negative = small RISE; the buoyant hull surfaces. */
-#define APP_DEPTH_HOLD_FAILSAFE_PERMILLE      (-150.0f)
-/* Good depth samples in a row before the PID takes over again. */
-#define APP_DEPTH_HOLD_RESUME_GOOD_SAMPLES      5U
-/* Max depth output (permille). 1000 = full 300 us both dive and rise. */
-#define APP_DEPTH_HOLD_OUTPUT_LIMIT_PERMILLE   1000.0f
+#define APP_DEPTH_HOLD_HOVER_BIAS_PERMILLE    (250)
 /* Light LPF only used if APP_KALMAN_ENABLED is 0. */
 #define APP_DEPTH_HOLD_MEASUREMENT_TAU_S        0.12f
-/* No P inside this band (integral and D keep running). */
+/* Ignore depth error inside this band so zero-noise does not spin thrusters. */
 #define APP_DEPTH_HOLD_ERROR_DEADBAND_M         0.04f
 /* If raw depth jumps more than this vs filter, snap filter (hand lift / surge). */
 #define APP_DEPTH_HOLD_MEASUREMENT_JUMP_M       0.12f
@@ -200,12 +188,10 @@
 #define APP_KALMAN_ATTITUDE_R                   2.5e-2f
 #define APP_KALMAN_YAW_Q                        5.0e-2f
 #define APP_KALMAN_YAW_R                        4.0f
-/* Output slew (permille/s), applied always incl. dive<->rise reversal.
- * 1500 = 0 -> full thrust in ~0.7 s. */
-#define APP_DEPTH_HOLD_OUTPUT_RATE_PER_S      1500.0f
+/* Effectively no slew: heave tracks PID immediately. */
+#define APP_DEPTH_HOLD_OUTPUT_RATE_PER_S     20000.0f
 #define APP_DEPTH_HOLD_MAX_SETPOINT_M           5.0f
-/* No fresh depth sample for this long -> failsafe (samples every 100 ms). */
-#define APP_DEPTH_HOLD_SENSOR_STALE_MS         300U
+#define APP_DEPTH_HOLD_SENSOR_STALE_MS         500U
 
 /* +1 / -1 flips vertical thruster direction for depth hold.
  * +1 (verified in the pool): positive heave = dive, so the ROV descends when

@@ -139,27 +139,6 @@ typedef enum
 static QueueHandle_t commUartRxQueueHandle;
 static QueueHandle_t motorTestQueueHandle;
 static QueueHandle_t pidTuneQueueHandle;
-/* DTUNE <hover> <deadband_m> <slew> [margin_m] [iclamp] [izone_m] */
-typedef struct
-{
-  float hover;
-  float deadband;
-  float slew;
-  float margin;
-  float ilimit;
-  float izone;
-  uint8_t count;   /* 3..6 values given */
-} DepthTuneRequest_t;
-static QueueHandle_t depthTuneQueueHandle;
-static DepthTuneRequest_t s_depthTuneRx;
-static DepthTuneRequest_t s_depthTuneApply;
-static volatile float liveDepthHoverPermille =
-    (float)APP_DEPTH_HOLD_HOVER_BIAS_PERMILLE;
-static volatile float liveDepthDeadbandM = APP_DEPTH_HOLD_ERROR_DEADBAND_M;
-static volatile float liveDepthSlewPerS = APP_DEPTH_HOLD_OUTPUT_RATE_PER_S;
-static volatile float liveDepthMarginM = APP_DEPTH_HOLD_OVERDEPTH_MARGIN_M;
-static volatile float liveDepthILimit = APP_DEPTH_HOLD_INTEGRAL_LIMIT_PERMILLE;
-static volatile float liveDepthIZoneM = APP_DEPTH_HOLD_INTEGRAL_ZONE_M;
 
 /* dstat: depth-hold health counters (survive link loss; RAM only).
  * Written by controlSafetyTask; uartTask copies under a critical section. */
@@ -337,10 +316,6 @@ static bool ParsePitchPidCommand(const char *command,
 static void SendPitchPidGainsMessage(float kp, float ki, float kd);
 #endif
 static void SendDepthPidGainsMessage(float kp, float ki, float kd);
-static bool ParseDepthTuneCommand(const char *command,
-                                  bool *has_values,
-                                  DepthTuneRequest_t *values);
-static void SendDepthTuneMessage(void);
 static void SendDepthStatsMessage(void);
 static void DepthStats_Tick(uint32_t now_ms, bool sample_ok,
                             int32_t depth_mm, bool failsafe_active);
@@ -414,14 +389,12 @@ void MX_FREERTOS_Init(void) {
   commUartRxQueueHandle = xQueueCreate(128U, sizeof(uint8_t));
   motorTestQueueHandle = xQueueCreate(1U, sizeof(MotorTestRequest_t));
   pidTuneQueueHandle = xQueueCreate(1U, sizeof(PidTuneRequest_t));
-  depthTuneQueueHandle = xQueueCreate(1U, sizeof(DepthTuneRequest_t));
   yawPidTuneQueueHandle = xQueueCreate(1U, sizeof(PidTuneRequest_t));
 #if APP_PITCH_HOLD_ENABLED
   pitchPidTuneQueueHandle = xQueueCreate(1U, sizeof(PidTuneRequest_t));
 #endif
   if ((commUartRxQueueHandle == NULL) || (motorTestQueueHandle == NULL) ||
-      (pidTuneQueueHandle == NULL) || (yawPidTuneQueueHandle == NULL) ||
-      (depthTuneQueueHandle == NULL)
+      (pidTuneQueueHandle == NULL) || (yawPidTuneQueueHandle == NULL)
 #if APP_PITCH_HOLD_ENABLED
       || (pitchPidTuneQueueHandle == NULL)
 #endif
@@ -825,7 +798,6 @@ void StartUartTask(void *argument)
         {
           SendDepthPidGainsMessage(liveDepthPidKp, liveDepthPidKi,
                                    liveDepthPidKd);
-          SendDepthTuneMessage();
           CommTest_UART_SendText((const uint8_t *)s_fwVersionLine,
                                  (uint16_t)(sizeof(s_fwVersionLine) - 1U));
         }
@@ -853,48 +825,11 @@ void StartUartTask(void *argument)
                                    pidTuneRequest.kd);
         }
       }
-      else if (ParseDepthTuneCommand(command, &pidHasValues, &s_depthTuneRx))
+      else if (strncmp(command, "DTUNE", 5) == 0)
       {
-        static const uint8_t dtuneBadMessage[] = "DTUNE BAD\r\n";
-        static const uint8_t dtuneBusyMessage[] = "DTUNE BUSY\r\n";
-
-        if (!pidHasValues)
-        {
-          SendDepthTuneMessage();
-        }
-        else if ((s_depthTuneRx.hover < -1000.0f) ||
-                 (s_depthTuneRx.hover > 1000.0f) ||
-                 (s_depthTuneRx.deadband < 0.0f) ||
-                 (s_depthTuneRx.deadband > 0.5f) ||
-                 (s_depthTuneRx.slew < 50.0f) ||
-                 (s_depthTuneRx.slew > 20000.0f) ||
-                 (s_depthTuneRx.margin < 0.05f) ||
-                 (s_depthTuneRx.margin > 2.0f) ||
-                 (s_depthTuneRx.ilimit < 0.0f) ||
-                 (s_depthTuneRx.ilimit > 1000.0f) ||
-                 (s_depthTuneRx.izone < 0.02f) ||
-                 (s_depthTuneRx.izone > 2.0f))
-        {
-          CommTest_UART_SendText(dtuneBadMessage,
-                                 sizeof(dtuneBadMessage) - 1U);
-        }
-        else if ((depthTuneQueueHandle == NULL) ||
-                 (xQueueOverwrite(depthTuneQueueHandle,
-                                  &s_depthTuneRx) != pdPASS))
-        {
-          CommTest_UART_SendText(dtuneBusyMessage,
-                                 sizeof(dtuneBusyMessage) - 1U);
-        }
-        else
-        {
-          liveDepthHoverPermille = s_depthTuneRx.hover;
-          liveDepthDeadbandM = s_depthTuneRx.deadband;
-          liveDepthSlewPerS = s_depthTuneRx.slew;
-          liveDepthMarginM = s_depthTuneRx.margin;
-          liveDepthILimit = s_depthTuneRx.ilimit;
-          liveDepthIZoneM = s_depthTuneRx.izone;
-          SendDepthTuneMessage();
-        }
+        /* dtune belonged to the depthfix2 controller; old depth logic here. */
+        CommTest_UART_SendText(
+            (const uint8_t *)"DTUNE N/A (old depth logic, use pid)\r\n", 38U);
       }
       else if (strcmp(command, "DSTAT") == 0)
       {
@@ -1669,94 +1604,6 @@ static void SendDepthPidGainsMessage(float kp, float ki, float kd)
   }
 }
 
-/* DTUNE                       -> print
- * DTUNE <hover_permille> <deadband_m> <slew_per_s>
- *       [overdepth_margin_m] [integral_clamp_permille] [integral_zone_m] */
-static bool ParseDepthTuneCommand(const char *command,
-                                  bool *has_values,
-                                  DepthTuneRequest_t *values)
-{
-  const char *cursor;
-  float v[6];
-  uint8_t count = 0U;
-
-  if ((command == NULL) || (has_values == NULL) || (values == NULL))
-  {
-    return false;
-  }
-  if ((strncmp(command, "DTUNE", 5) != 0) ||
-      ((command[5] != '\0') && (command[5] != ' ') && (command[5] != '\t')))
-  {
-    return false;
-  }
-
-  cursor = &command[5];
-  for (;;)
-  {
-    while ((*cursor == ' ') || (*cursor == '\t'))
-    {
-      cursor++;
-    }
-    if (*cursor == '\0')
-    {
-      break;
-    }
-    if ((count >= 6U) || !ParseFloatToken(cursor, &v[count], &cursor))
-    {
-      return false;
-    }
-    count++;
-  }
-
-  if (count == 0U)
-  {
-    *has_values = false;
-    return true;
-  }
-  if (count < 3U)
-  {
-    return false;
-  }
-
-  values->hover = v[0];
-  values->deadband = v[1];
-  values->slew = v[2];
-  values->margin = (count > 3U) ? v[3] : liveDepthMarginM;
-  values->ilimit = (count > 4U) ? v[4] : liveDepthILimit;
-  values->izone = (count > 5U) ? v[5] : liveDepthIZoneM;
-  values->count = count;
-  *has_values = true;
-  return true;
-}
-
-static int RoundToInt(float value)
-{
-  return (int)((value >= 0.0f) ? (value + 0.5f) : (value - 0.5f));
-}
-
-/* "DTUNE h=150 db=0.040 sl=1500 mg=0.300 ic=300 iz=0.300" */
-static void SendDepthTuneMessage(void)
-{
-  char message[96];
-  int written;
-  int deadbandMm = RoundToInt(liveDepthDeadbandM * 1000.0f);
-  int marginMm = RoundToInt(liveDepthMarginM * 1000.0f);
-  int izoneMm = RoundToInt(liveDepthIZoneM * 1000.0f);
-
-  written = snprintf(message, sizeof(message),
-                     "DTUNE h=%d db=%d.%03d sl=%d mg=%d.%03d ic=%d iz=%d.%03d\r\n",
-                     RoundToInt(liveDepthHoverPermille),
-                     deadbandMm / 1000, deadbandMm % 1000,
-                     RoundToInt(liveDepthSlewPerS),
-                     marginMm / 1000, marginMm % 1000,
-                     RoundToInt(liveDepthILimit),
-                     izoneMm / 1000, izoneMm % 1000);
-  if (written > 0)
-  {
-    CommTest_UART_SendText((const uint8_t *)message, (uint16_t)written);
-  }
-}
-
 /* Called every control tick while depth hold is requested. */
 static void DepthStats_Tick(uint32_t now_ms, bool sample_ok,
                             int32_t depth_mm, bool failsafe_active)
@@ -2439,6 +2286,9 @@ static void StartControlSafetyTask(void *argument)
     .kp = APP_DEPTH_HOLD_KP,
     .ki = APP_DEPTH_HOLD_KI,
     .kd = APP_DEPTH_HOLD_KD,
+    .ke = APP_DEPTH_HOLD_KE,
+    .ku = APP_DEPTH_HOLD_KU,
+    .sat = APP_DEPTH_HOLD_SAT,
     .kn = APP_DEPTH_HOLD_KN,
     .sample_time_s = APP_DEPTH_HOLD_SAMPLE_TIME_S,
     .minimum_setpoint_m = 0.0f,
@@ -2449,14 +2299,10 @@ static void StartControlSafetyTask(void *argument)
     .maximum_output_rate_per_s = APP_DEPTH_HOLD_OUTPUT_RATE_PER_S,
     .error_deadband_m = APP_DEPTH_HOLD_ERROR_DEADBAND_M,
     .measurement_jump_m = APP_DEPTH_HOLD_MEASUREMENT_JUMP_M,
+    .pwm_boost_us = APP_DEPTH_HOLD_PWM_BOOST_US,
+    .rise_boost_us = APP_DEPTH_HOLD_RISE_BOOST_US,
+    .pwm_limit_us = APP_DEPTH_HOLD_PWM_LIMIT_US,
     .hover_bias_permille = (float)APP_DEPTH_HOLD_HOVER_BIAS_PERMILLE,
-    .integral_limit_permille = APP_DEPTH_HOLD_INTEGRAL_LIMIT_PERMILLE,
-    .output_limit_permille = APP_DEPTH_HOLD_OUTPUT_LIMIT_PERMILLE,
-    .integral_zone_m = APP_DEPTH_HOLD_INTEGRAL_ZONE_M,
-    .overdepth_margin_m = APP_DEPTH_HOLD_OVERDEPTH_MARGIN_M,
-    .absolute_max_depth_m = APP_DEPTH_HOLD_ABSOLUTE_MAX_DEPTH_M,
-    .failsafe_permille = APP_DEPTH_HOLD_FAILSAFE_PERMILLE,
-    .resume_good_samples = APP_DEPTH_HOLD_RESUME_GOOD_SAMPLES,
     .heave_direction = APP_DEPTH_HOLD_HEAVE_DIRECTION
   };
   const YawControllerConfig_t yawControllerConfig = {
@@ -2592,20 +2438,6 @@ static void StartControlSafetyTask(void *argument)
         liveDepthPidKi = pidTuneRequest.ki;
         liveDepthPidKd = pidTuneRequest.kd;
       }
-    }
-
-    if ((depthTuneQueueHandle != NULL) &&
-        (xQueueReceive(depthTuneQueueHandle, &s_depthTuneApply, 0U) ==
-         pdPASS))
-    {
-      (void)DepthController_SetTuning(&depthController,
-                                      s_depthTuneApply.hover,
-                                      s_depthTuneApply.deadband,
-                                      s_depthTuneApply.slew);
-      (void)DepthController_SetSafetyTuning(&depthController,
-                                            s_depthTuneApply.margin,
-                                            s_depthTuneApply.ilimit,
-                                            s_depthTuneApply.izone);
     }
 
     /* dstat clear (command, boot, or each new arm). */
@@ -2865,7 +2697,7 @@ static void StartControlSafetyTask(void *argument)
           {
             if (lastDepthSampleMs == 0U)
             {
-              depthUpdatePeriodS = APP_DEPTH_HOLD_SAMPLE_TIME_S;
+              depthUpdatePeriodS = 0.02f;
             }
             else
             {
@@ -2874,8 +2706,6 @@ static void StartControlSafetyTask(void *argument)
                   1000.0f;
             }
 
-            /* Consume this sample either way so a bad one is not retried. */
-            lastDepthSampleMs = telemetry.depth_sample_at_ms;
             if (!DepthController_Update(
                     &depthController,
                     (float)activeCommand.depth_setpoint_mm / 1000.0f,
@@ -2885,8 +2715,15 @@ static void StartControlSafetyTask(void *argument)
             {
               controlFault = true;
             }
+            else
+            {
+              lastDepthSampleMs = telemetry.depth_sample_at_ms;
+            }
+            depthController.failsafe_active = false;
 #if APP_RAW_STREAM_ENABLED
             {
+              /* Old controller: P = PID part (us), I = dive/rise boost (us),
+               * D = 0, u = final heave permille. */
               RawRecord_t rp;
               rp.type = (uint8_t)RAW_REC_DEPTH_PID;
               rp.u.pid.setpoint_mm = activeCommand.depth_setpoint_mm;
@@ -2904,14 +2741,6 @@ static void StartControlSafetyTask(void *argument)
               {
                 rp.u.pid.flags |= RAW_PID_FLAG_SNAPPED;
               }
-              if (depthController.failsafe_active)
-              {
-                rp.u.pid.flags |= RAW_PID_FLAG_FAILSAFE;
-              }
-              if (depthController.overdepth_active)
-              {
-                rp.u.pid.flags |= RAW_PID_FLAG_OVERDEPTH;
-              }
               if (controlFault)
               {
                 rp.u.pid.flags |= RAW_PID_FLAG_REJECTED;
@@ -2921,34 +2750,26 @@ static void StartControlSafetyTask(void *argument)
 #endif
           }
 
-          if (controlFault)
+          DepthStats_Tick(nowMs, !controlFault, telemetry.depth_mm, false);
+          if (!controlFault)
           {
-            /* Bad sample: failsafe (small rise, never push down). */
-            DepthController_Fallback(
-                &depthController,
-                (float)CONTROL_SAFETY_PERIOD_MS / 1000.0f,
-                &depthHeavePermille);
+            activeCommand.heave_permille = depthHeavePermille;
+            depthHoldActive = true;
+            PublishDepthDebug(
+                (float)activeCommand.depth_setpoint_mm / 1000.0f,
+                (float)telemetry.depth_mm / 1000.0f,
+                depthHeavePermille,
+                1U);
           }
-          DepthStats_Tick(nowMs, !controlFault, telemetry.depth_mm,
-                          depthController.failsafe_active);
-          activeCommand.heave_permille = depthHeavePermille;
-          depthHoldActive = true;
-          PublishDepthDebug(
-              (float)activeCommand.depth_setpoint_mm / 1000.0f,
-              (float)telemetry.depth_mm / 1000.0f,
-              depthHeavePermille,
-              1U);
         }
         else
         {
-          /* Stale / missing / frozen depth (>APP_DEPTH_HOLD_SENSOR_STALE_MS):
-           * never hold the last command (that dove to the pool bottom).
-           * Failsafe = small rise so the buoyant hull surfaces; hold stays
-           * latched and resumes after good samples return. */
-          DepthController_Fallback(
-              &depthController,
-              (float)CONTROL_SAFETY_PERIOD_MS / 1000.0f,
-              &depthHeavePermille);
+          /* Stale depth: keep last heave, do NOT kill the whole mission. */
+          if (!depthController.failsafe_active)
+          {
+            depthController.failsafe_active = true;   /* dstat counter only */
+            ++depthController.failsafe_events;
+          }
           DepthStats_Tick(nowMs, false, 0, true);
           activeCommand.heave_permille = depthHeavePermille;
           depthHoldActive = (depthHeavePermille != 0) || depthMissionLatched;
