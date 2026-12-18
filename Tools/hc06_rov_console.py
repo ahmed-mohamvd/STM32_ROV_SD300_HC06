@@ -380,8 +380,8 @@ class RovConsole:
             self.ascii_log.append((time.time(), line))
             # Replies you asked for are always shown, even with quiet on.
             if self.print_ascii or line.startswith(
-                ("PID ", "DTUNE", "DSTAT", "FW ")
-            ):
+                ("PID ", "DTUNE", "DSTAT", "FW ", "PONG", "UNKNOWN")
+            ) or line.endswith((" ON", " BAD", " BUSY")):
                 print(f"\nSTM32: {line}")
 
     def _parse_motor_line(self, line: str) -> None:
