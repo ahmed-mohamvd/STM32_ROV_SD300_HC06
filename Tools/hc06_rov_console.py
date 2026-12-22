@@ -570,7 +570,8 @@ class RovConsole:
             self.ascii_log.append((time.time(), line))
             # Replies you asked for are always shown, even with quiet on.
             if self.print_ascii or line.startswith(
-                ("PID ", "DTUNE", "DSTAT", "FW ", "PONG", "UNKNOWN")
+                ("PID ", "DTUNE", "DSTAT", "FW ", "PONG", "UNKNOWN", "RESETTING",
+                 "OMNI ")
             ) or line.endswith((" ON", " BAD", " BUSY")):
                 print(f"\nSTM32: {line}")
 
@@ -751,17 +752,14 @@ Commands:
   s1- .. s8-         reverse one motor sign (m1..m4 vertical, m5..m8 horizontal)
   s1+ .. s8+         restore that motor sign to normal
   pid                read live depth-hold PID gains + DTUNE values
-  pid <kp> <ki> <kd> set depth PID (default 2.0 0.05 1.5, max 50)
+  pid <kp> <ki> <kd> set depth PID (default 2.0 0 0, max 50)
                      kp: 1.0 = 1 m error -> full 300 us; ki per m*s;
                      kd per m/s of vertical speed (braking)
-  dtune              read depth hover / deadband / slew / margin / I clamp / I zone
-  dtune <hover> <deadband_m> <slew> [margin_m] [iclamp] [izone_m]
-                     hover permille (-1000..1000, + = push down; 150 = 45 us)
-                     deadband 0..0.5 m, slew 50..20000 permille/s
-                     margin 0.05..2 m: deeper than target+margin = no push-down
-                     iclamp 0..1000 permille, izone 0.02..2 m (integrate only
-                     when closer than this). Default:
-                     dtune 150 0.04 1500 0.3 300 0.3
+  dtune              read depth hover / deadband / dive boost / rise boost
+  dtune <hover> <deadband_m> <dive_boost_us> <rise_boost_us>
+                     hover permille (-1000..1000, - = push UP; -350 = 105 us up)
+                     deadband 0..0.5 m, boosts 0..300 us. Default after reboot:
+                     dtune -350 0.04 40 120
   dstat              depth health since last arm / 'dstat clear': samples,
                      I2C errors, bus recoveries, frozen sensor, dropouts,
                      longest dropout, failsafe count/time, over-depth cutoffs,
@@ -788,6 +786,13 @@ Commands:
   left [deg]         in-place turn LEFT (default 90 deg, closed loop on IMU yaw)
   right [deg]        in-place turn RIGHT (default 90 deg)
   strafe left|right  open-loop sideways thrust; 'strafe off' stops
+  omni <forward> <side> <turn> <seconds>
+                     all directions at once, in % (-100..100), 0.5 to 60 s.
+                     + = forward / right / turn right, - = the opposite.
+                     turn 0 locks the heading. Depth hold keeps running and
+                     the ROV stops the move by itself when the time is over.
+                     omni 40 40 0 5 = diagonal forward-right for 5 s;
+                     'omni off' stops early
   yawdir +|-         flip heading polarity if turns go the wrong way / time out
   pitchdir +|-       flip pitch polarity if nose fights the wrong way
   mstop              stop forward/backward/yaw/strafe/pitch motion
@@ -796,6 +801,9 @@ Commands:
   pitchpid           read pitch PID gains (IMU level hold on verticals)
   pitchpid <kp> <ki> <kd>  set pitch PID (classic floats, max 50)
   neutral            zero all manual axes
+  reset              restart the STM32 over Bluetooth (motors stop, E-Stop
+                     set). Depth zero is re-taken at boot: ROV AT THE SURFACE.
+                     Afterwards: clear, arm, set PID/dtune again.
   up                 request STM32 ROM bootloader over HC-06, then close console
   help               show this list
   quit               send Emergency Stop and exit
@@ -964,7 +972,7 @@ def handle_command(console: RovConsole, line: str) -> str:
                 console.send_ascii("PID")
                 print(
                     "Requested live PID gains; wait for STM32: "
-                    "PID <kp> <ki> <kd> then DTUNE h= db= sl="
+                    "PID <kp> <ki> <kd> then DTUNE h= db= dive= rise= and FW ..."
                 )
             elif len(words) == 4:
                 kp = float(words[1])
@@ -985,22 +993,20 @@ def handle_command(console: RovConsole, line: str) -> str:
                 console.send_ascii("DTUNE")
                 print(
                     "Requested depth tuning; wait for STM32: "
-                    "DTUNE h= db= sl= mg= ic= iz="
+                    "DTUNE h= db= dive= rise="
                 )
-            elif 4 <= len(words) <= 7:
+            elif len(words) == 5:
                 values = [float(w) for w in words[1:]]
                 limits = [
                     ("hover", -1000.0, 1000.0),
                     ("deadband_m", 0.0, 0.5),
-                    ("slew", 50.0, 20000.0),
-                    ("margin_m", 0.05, 2.0),
-                    ("iclamp", 0.0, 1000.0),
-                    ("izone_m", 0.02, 2.0),
+                    ("dive_boost_us", 0.0, 300.0),
+                    ("rise_boost_us", 0.0, 300.0),
                 ]
                 for value, (name, low, high) in zip(values, limits):
                     if not low <= value <= high:
                         raise ValueError(f"{name} must be between {low:g} and {high:g}")
-                text = " ".join(f"{v:.3f}" for v in values)
+                text = " ".join(f"{v:.3f}".rstrip("0").rstrip(".") for v in values)
                 console.send_ascii(f"DTUNE {text}")
                 print(
                     f"Sent DTUNE {text} — applies live; reverts to app_mode.h "
@@ -1008,8 +1014,8 @@ def handle_command(console: RovConsole, line: str) -> str:
                 )
             else:
                 raise ValueError(
-                    "use 'dtune' or 'dtune <hover> <deadband_m> <slew> "
-                    "[margin_m] [iclamp] [izone_m]'"
+                    "use 'dtune' or 'dtune <hover> <deadband_m> "
+                    "<dive_boost_us> <rise_boost_us>'"
                 )
         elif command == "dstat":
             if len(words) == 2 and words[1].lower() == "clear":
@@ -1020,6 +1026,15 @@ def handle_command(console: RovConsole, line: str) -> str:
                 print("Requested depth stats; wait for STM32: FW ... / DSTAT ...")
             else:
                 raise ValueError("use 'dstat' or 'dstat clear'")
+        elif command == "reset":
+            # Stop everything first; the reboot also re-latches E-Stop here.
+            console.latch_estop()
+            console.send_ascii("RESET")
+            print(
+                "Sent RESET - STM32 restarts in ~0.1 s (wait for RESETTING / "
+                "ROV RESTARTED). Depth zero is taken at boot: do this only at "
+                "the surface. Then clear, arm and set PID/dtune again."
+            )
         elif command == "ver":
             console.send_ascii("VER")
             print("Requested firmware version; wait for STM32: FW ...")
@@ -1278,6 +1293,37 @@ def handle_command(console: RovConsole, line: str) -> str:
                 else:
                     console.send_ascii("SLEFT" if side == "left" else "SRIGHT")
                     print(f"STRAFE {side.upper()} - sideways thrust. 'strafe off' / mstop to stop.")
+        elif command == "omni":
+            if len(words) == 2 and words[1].lower() == "off":
+                print_stop_result(
+                    console.send_stop("MSTOP"), "Motion stopped (MSTOP)."
+                )
+                return "ok"
+            if len(words) != 5:
+                raise ValueError(
+                    "use 'omni <forward> <side> <turn> <seconds>' or 'omni off'"
+                )
+            forward, side, turn, seconds = (float(word) for word in words[1:])
+            if not all(-100.0 <= axis <= 100.0 for axis in (forward, side, turn)):
+                raise ValueError("forward, side and turn must be -100 to 100 (%)")
+            # The firmware works in 0.1 % steps.
+            forward, side, turn = (round(axis, 1) for axis in (forward, side, turn))
+            if not (forward or side or turn):
+                raise ValueError("forward, side and turn are all 0: nothing to do")
+            if not 0.5 <= seconds <= 60.0:
+                raise ValueError("seconds must be between 0.5 and 60")
+            state = console.get_command()
+            if state.emergency_stop or (not state.armed):
+                print("Run 'clear' then 'arm' before omni.")
+            else:
+                console.send_ascii(
+                    f"OMNI {forward:.1f} {side:.1f} {turn:.1f} {seconds:.2f}"
+                )
+                print(
+                    f"OMNI forward={forward:g}% side={side:g}% turn={turn:g}% for "
+                    f"{seconds:g} s. The ROV stops by itself (STM32: OMNI DONE); "
+                    "'omni off' / mstop to stop early."
+                )
         elif command == "yawdir":
             if len(words) != 2 or words[1] not in ("+", "-"):
                 raise ValueError("use 'yawdir +' or 'yawdir -'")

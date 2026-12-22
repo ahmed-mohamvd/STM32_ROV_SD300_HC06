@@ -97,6 +97,7 @@ depth <m> / hold on|off
 cruise on|off
 startvideo <depth_m> <time_s>
 videohc <depth_m> <leg_s> <turn_s> [yaw_speed] [settle_s]
+omni <forward%> <side%> <turn%> <seconds>   (+ = forward / right / turn right)
 yawhold on|off / left 90 / right 90 / yaw180
 pitchhold on|off
 yawpid / pitchpid / pid

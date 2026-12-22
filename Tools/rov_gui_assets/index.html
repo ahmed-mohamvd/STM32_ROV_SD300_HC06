@@ -80,6 +80,7 @@
   button { background: #22303f; color: var(--text); border: 1px solid #33465c; border-radius: 8px;
            padding: 8px 12px; font: inherit; font-weight: 600; cursor: pointer; }
   button:hover { background: #2b3d51; }
+  .omni { display: grid; grid-template-columns: repeat(3, 56px); gap: 6px; }
   button:active { transform: translateY(1px); }
   button.go { background: #12402a; border-color: #1f7a4d; }
   button.go:hover { background: #185236; }
@@ -202,7 +203,7 @@
       </div>
       <div class="row">
         <span class="lbl">Depth PID</span>
-        kp <input type="number" id="kpIn" value="0.2" min="0" max="50" step="0.05">
+        kp <input type="number" id="kpIn" value="2.0" min="0" max="50" step="0.05">
         ki <input type="number" id="kiIn" value="0" min="0" max="50" step="0.01">
         kd <input type="number" id="kdIn" value="0" min="0" max="50" step="0.05">
         <button onclick="send('pid')">Read</button>
@@ -215,6 +216,7 @@
         <button onclick="send('dstat clear')">DSTAT clear</button>
         <button onclick="send('ver')">Version</button>
         <button onclick="send('ping')">Ping</button>
+        <button onclick="resetRov()">Reset STM32</button>
       </div>
       <div class="row">
         <span class="lbl">Vertical</span>
@@ -231,6 +233,28 @@
         <button class="go" onclick="send('yawhold on')">Yaw hold (tune)</button>
         <button onclick="send('strafe left')">&#8592; Strafe L</button>
         <button onclick="send('strafe right')">Strafe R &#8594;</button>
+      </div>
+      <div class="row">
+        <span class="lbl">Omni</span>
+        <div class="omni">
+          <button onclick="omni(1,-1,0)" title="forward-left">&#8598;</button>
+          <button onclick="omni(1,0,0)" title="forward">&#8593;</button>
+          <button onclick="omni(1,1,0)" title="forward-right">&#8599;</button>
+          <button onclick="omni(0,-1,0)" title="left">&#8592;</button>
+          <button class="stop" onclick="send('omni off')">Stop</button>
+          <button onclick="omni(0,1,0)" title="right">&#8594;</button>
+          <button onclick="omni(-1,-1,0)" title="back-left">&#8601;</button>
+          <button onclick="omni(-1,0,0)" title="back">&#8595;</button>
+          <button onclick="omni(-1,1,0)" title="back-right">&#8600;</button>
+          <button onclick="omni(0,0,-1)" title="turn left on the spot">&#8634;</button>
+          <span></span>
+          <button onclick="omni(0,0,1)" title="turn right on the spot">&#8635;</button>
+        </div>
+        <div>
+          <input type="number" id="omniPowerIn" value="40" min="5" max="100" step="5"> % power<br>
+          <input type="number" id="omniTurnIn" value="0" min="-100" max="100" step="5" title="added to the 8 directions; 0 locks the heading"> % turn while moving (+ right)<br>
+          <input type="number" id="omniTimeIn" value="3" min="0.5" max="60" step="0.5"> s
+        </div>
       </div>
       <div class="row">
         <span class="lbl">Turn</span>
@@ -257,7 +281,7 @@
       </div>
       <div class="row">
         <span class="lbl">Command</span>
-        <input type="text" id="cmdIn" class="cmd" placeholder="any console command: pid 0.2 0 0, m5+, s6-, yawdir -, help ...">
+        <input type="text" id="cmdIn" class="cmd" placeholder="any console command: pid 2 0 0, dtune -350 0.04 40 120, m5+, s6-, yawdir -, help ...">
         <button onclick="sendBox()">Send</button>
       </div>
       <div id="log"></div>
@@ -325,7 +349,7 @@ function placeBadge(m) {
 }
 
 /* ---------- chips ---------- */
-const MODE_CHIPS = ['IDLE','FORWARD','BACKWARD','CRUISE','CRUISE BACK','YAW HOLD','OPEN YAW','TURN LEFT','TURN RIGHT','STRAFE LEFT','STRAFE RIGHT','DEPTH HOLD','RISE','DIVE'];
+const MODE_CHIPS = ['IDLE','FORWARD','BACKWARD','CRUISE','CRUISE BACK','YAW HOLD','OPEN YAW','TURN LEFT','TURN RIGHT','STRAFE LEFT','STRAFE RIGHT','OMNI','DEPTH HOLD','RISE','DIVE'];
 $('modeChips').innerHTML = MODE_CHIPS.map(n => '<span class="pill" data-mode="' + n + '">' + n + '</span>').join('');
 const FLAG_GOOD = ['ARMED','LINK_OK','DEPTH_VALID','ATTITUDE_VALID','YAW_VALID','DEPTH_HOLD_ACTIVE','IMU_DETECTED','DEPTH_DETECTED','MAG_DETECTED'];
 const FLAG_BAD = ['FAILSAFE','SENSOR_FAULT','CONTROL_FAULT','CRC_ERROR'];
@@ -360,6 +384,10 @@ function deriveMode(s) {
   }
   else if (m === 4) { active.add('STRAFE LEFT'); big = 'STRAFE LEFT'; }
   else if (m === 5) { active.add('STRAFE RIGHT'); big = 'STRAFE RIGHT'; }
+  else if (m === 11) {
+    active.add('OMNI'); big = 'OMNI';
+    if (s.last_motion_cmd) sub.push('cmd: ' + s.last_motion_cmd);
+  }
   if (mt.vertical_mode === 1) { active.add('RISE'); big = (m ? big + ' + ' : '') + 'RISE'; }
   else if (mt.vertical_mode === 2) { active.add('DIVE'); big = (m ? big + ' + ' : '') + 'DIVE'; }
   else if (flags.includes('DEPTH_HOLD_ACTIVE')) {
@@ -497,10 +525,20 @@ async function send(line) {
                               body: JSON.stringify({ line }) });
   } catch (e) { /* shown by poll() */ }
 }
+function omni(fwd, side, turn) {
+  const p = Math.abs(Number(val('omniPowerIn')));
+  // A diagonal drives 2 motors with both axes added: 0.7 keeps the same thrust.
+  const k = (fwd && side) ? 0.7 * p : p;
+  const t = turn ? turn * p : Number(val('omniTurnIn'));
+  send('omni ' + [fwd * k, side * k, t].map(v => +v.toFixed(1)).join(' ') + ' ' + val('omniTimeIn'));
+}
 function setPid() {
   const g = ['kpIn', 'kiIn', 'kdIn'].map(id => $(id).value.trim());
   if (g.some(v => v === '')) { alert('Fill in kp, ki and kd first.'); return; }
   send('pid ' + g.join(' '));
+}
+function resetRov() {
+  if (confirm('Restart the STM32 now?\n\nOnly with the ROV at the SURFACE: depth zero is taken again at boot.\nAfterwards: clear, arm and set PID/dtune again.')) send('reset');
 }
 function sendBox() {
   const el = $('cmdIn');

@@ -71,6 +71,15 @@ typedef struct
   float kd;
 } PidTuneRequest_t;
 
+/* dtune <hover_permille> <deadband_m> <dive_boost_us> <rise_boost_us> */
+typedef struct
+{
+  float hover_permille;
+  float deadband_m;
+  float dive_boost_us;
+  float rise_boost_us;
+} DepthTuneRequest_t;
+
 typedef enum
 {
   MOTION_MODE_OFF = 0,
@@ -83,7 +92,8 @@ typedef enum
   MOTION_MODE_CRUISE_BACK = 7,   /* backward + heading PID */
   MOTION_MODE_HEADING_HOLD = 8,  /* yaw PID only — home tuning, no surge */
   MOTION_MODE_OPEN_YAW = 9,      /* open-loop yaw (video hardcoded turn) */
-  MOTION_MODE_PITCH_HOLD = 10    /* pitch PID only — tip hull, no surge/yaw */
+  MOTION_MODE_PITCH_HOLD = 10,   /* pitch PID only — tip hull, no surge/yaw */
+  MOTION_MODE_OMNI = 11          /* timed surge + sway + yaw mix */
 } MotionMode_t;
 
 #if APP_VIDEO_MISSION_ENABLED
@@ -139,6 +149,7 @@ typedef enum
 static QueueHandle_t commUartRxQueueHandle;
 static QueueHandle_t motorTestQueueHandle;
 static QueueHandle_t pidTuneQueueHandle;
+static QueueHandle_t depthTuneQueueHandle;
 
 /* dstat: depth-hold health counters (survive link loss; RAM only).
  * Written by controlSafetyTask; uartTask copies under a critical section. */
@@ -168,6 +179,13 @@ static const char s_fwVersionLine[] =
 static volatile float liveDepthPidKp = APP_DEPTH_HOLD_KP;
 static volatile float liveDepthPidKi = APP_DEPTH_HOLD_KI;
 static volatile float liveDepthPidKd = APP_DEPTH_HOLD_KD;
+/* Same for "DTUNE" (uartTask writes them after queueing a change). */
+static DepthTuneRequest_t liveDepthTune = {
+  .hover_permille = (float)APP_DEPTH_HOLD_HOVER_BIAS_PERMILLE,
+  .deadband_m = APP_DEPTH_HOLD_ERROR_DEADBAND_M,
+  .dive_boost_us = APP_DEPTH_HOLD_PWM_BOOST_US,
+  .rise_boost_us = APP_DEPTH_HOLD_RISE_BOOST_US
+};
 /* Open-loop vertical force: 0=off, +1=rise (up), -1=dive (down). */
 static volatile int8_t verticalForceMode = 0;
 #if APP_MOTION_MODES_ENABLED
@@ -187,6 +205,12 @@ static volatile int8_t liveYawDirection = (int8_t)APP_YAW_HOLD_DIRECTION;
 static volatile uint8_t motionMissionLatched = 0U;
 /* 1 = waiting for depth settle before yaw latch + surge. */
 static volatile uint8_t cruiseAwaitDepthSettle = 0U;
+/* OMNI move: uartTask writes all of these in one critical section. */
+static volatile int16_t omniSurgePermille = 0;
+static volatile int16_t omniSwayPermille = 0;
+static volatile int16_t omniYawPermille = 0;   /* 0 = lock the heading */
+static volatile uint32_t omniDurationMs = 0U;
+static volatile uint8_t omniStartPending = 0U; /* control task stamps start */
 #if APP_VIDEO_MISSION_ENABLED
 static volatile uint8_t videoPhase = (uint8_t)VIDEO_PHASE_IDLE;
 static volatile uint32_t videoLegDurationMs = 0U;
@@ -300,6 +324,8 @@ static bool ParseFloatToken(const char *text, float *out_value,
                             const char **end_out);
 static bool ParseTurnCommand(const char *command, const char *name,
                              float *deg_out);
+static bool ParseOmniCommand(const char *command, float values[4],
+                             bool *valid);
 #if APP_VIDEO_MISSION_ENABLED
 static bool ParseStartVideoCommand(const char *command, float *depth_m,
                                    float *time_s);
@@ -321,6 +347,9 @@ static bool ParsePitchPidCommand(const char *command,
 static void SendPitchPidGainsMessage(float kp, float ki, float kd);
 #endif
 static void SendDepthPidGainsMessage(float kp, float ki, float kd);
+static bool ParseDepthTuneCommand(const char *command, bool *has_values,
+                                  DepthTuneRequest_t *values);
+static void SendDepthTuneMessage(const DepthTuneRequest_t *values);
 static void SendDepthStatsMessage(void);
 static void DepthStats_Tick(uint32_t now_ms, bool sample_ok,
                             int32_t depth_mm, bool failsafe_active);
@@ -394,12 +423,14 @@ void MX_FREERTOS_Init(void) {
   commUartRxQueueHandle = xQueueCreate(128U, sizeof(uint8_t));
   motorTestQueueHandle = xQueueCreate(1U, sizeof(MotorTestRequest_t));
   pidTuneQueueHandle = xQueueCreate(1U, sizeof(PidTuneRequest_t));
+  depthTuneQueueHandle = xQueueCreate(1U, sizeof(DepthTuneRequest_t));
   yawPidTuneQueueHandle = xQueueCreate(1U, sizeof(PidTuneRequest_t));
 #if APP_PITCH_HOLD_ENABLED
   pitchPidTuneQueueHandle = xQueueCreate(1U, sizeof(PidTuneRequest_t));
 #endif
   if ((commUartRxQueueHandle == NULL) || (motorTestQueueHandle == NULL) ||
-      (pidTuneQueueHandle == NULL) || (yawPidTuneQueueHandle == NULL)
+      (pidTuneQueueHandle == NULL) || (yawPidTuneQueueHandle == NULL) ||
+      (depthTuneQueueHandle == NULL)
 #if APP_PITCH_HOLD_ENABLED
       || (pitchPidTuneQueueHandle == NULL)
 #endif
@@ -533,6 +564,10 @@ void StartUartTask(void *argument)
   static const uint8_t rightMessage[] = "RIGHT ON\r\n";
   static const uint8_t strafeLeftMessage[] = "SLEFT ON\r\n";
   static const uint8_t strafeRightMessage[] = "SRIGHT ON\r\n";
+  static const uint8_t omniMessage[] = "OMNI ON\r\n";
+  static const uint8_t omniBadMessage[] = "OMNI BAD\r\n";
+  float omniValues[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  bool omniValid = false;
   static uint8_t yawDirMessage[] = "YAWDIR+\r\n";
   static const uint8_t mstopMessage[] = "MSTOP\r\n";
   static const uint8_t yawPidBusyMessage[] = "YAWPID BUSY\r\n";
@@ -545,6 +580,7 @@ void StartUartTask(void *argument)
   CommParseResult_t parseResult;
   PidTuneRequest_t pidTuneRequest;
   bool pidHasValues;
+  DepthTuneRequest_t depthTuneRequest;
   bool yawPidHasValues;
   float turnDeg = APP_MOTION_TURN_DEFAULT_DEG;
 #if APP_RAW_STREAM_ENABLED
@@ -570,6 +606,8 @@ void StartUartTask(void *argument)
   }
 
   CommTest_UART_SendText(readyMessage, sizeof(readyMessage) - 1U);
+  CommTest_UART_SendTextPatient((const uint8_t *)s_fwVersionLine,
+                                (uint16_t)(sizeof(s_fwVersionLine) - 1U));
 
   for(;;)
   {
@@ -803,6 +841,21 @@ void StartUartTask(void *argument)
         osDelay(100U);
         ROV_EnterSystemBootloader();
       }
+      else if (strcmp(command, "RESET") == 0)
+      {
+        /* Software reset over Bluetooth (no NRST wire needed). Depth zero is
+         * taken again at boot, so only use this with the ROV at the surface. */
+        static const uint8_t resetMessage[] = "RESETTING\r\n";
+
+        CommTest_UART_SendText(resetMessage, sizeof(resetMessage) - 1U);
+#if APP_RAW_STREAM_ENABLED
+        RawStream_PushCommand(command, RAW_CMD_OK, logReceivedMs);
+#endif
+        osDelay(100U);  /* let the reply leave the UART */
+        __disable_irq();
+        ROV_ForceNeutralOutputs();
+        NVIC_SystemReset();
+      }
 #if APP_SINGLE_MOTOR_TEST_ENABLED
       else if ((commandIndex == 3U) && (command[0] == 'M') &&
                (command[1] >= '1') && (command[1] <= '8') &&
@@ -856,8 +909,10 @@ void StartUartTask(void *argument)
         {
           SendDepthPidGainsMessage(liveDepthPidKp, liveDepthPidKi,
                                    liveDepthPidKd);
-          CommTest_UART_SendText((const uint8_t *)s_fwVersionLine,
-                                 (uint16_t)(sizeof(s_fwVersionLine) - 1U));
+          SendDepthTuneMessage(&liveDepthTune);
+          CommTest_UART_SendTextPatient(
+              (const uint8_t *)s_fwVersionLine,
+              (uint16_t)(sizeof(s_fwVersionLine) - 1U));
         }
         else if ((pidTuneRequest.kp < 0.0f) ||
                  (pidTuneRequest.ki < 0.0f) ||
@@ -891,9 +946,48 @@ void StartUartTask(void *argument)
       }
       else if (strncmp(command, "DTUNE", 5) == 0)
       {
-        /* dtune belonged to the depthfix2 controller; old depth logic here. */
-        CommTest_UART_SendText(
-            (const uint8_t *)"DTUNE N/A (old depth logic, use pid)\r\n", 38U);
+        static const uint8_t tuneBadMessage[] = "DTUNE BAD\r\n";
+        static const uint8_t tuneBusyMessage[] = "DTUNE BUSY\r\n";
+        const bool tuneParsed = ParseDepthTuneCommand(command, &pidHasValues,
+                                                      &depthTuneRequest);
+
+        if (tuneParsed && (!pidHasValues))
+        {
+          SendDepthTuneMessage(&liveDepthTune);
+        }
+        else if ((!tuneParsed) ||
+                 (depthTuneRequest.hover_permille < -1000.0f) ||
+                 (depthTuneRequest.hover_permille > 1000.0f) ||
+                 (depthTuneRequest.deadband_m < 0.0f) ||
+                 (depthTuneRequest.deadband_m > 0.5f) ||
+                 (depthTuneRequest.dive_boost_us < 0.0f) ||
+                 (depthTuneRequest.dive_boost_us >
+                  APP_DEPTH_HOLD_PWM_LIMIT_US) ||
+                 (depthTuneRequest.rise_boost_us < 0.0f) ||
+                 (depthTuneRequest.rise_boost_us >
+                  APP_DEPTH_HOLD_PWM_LIMIT_US))
+        {
+#if APP_RAW_STREAM_ENABLED
+          logStatus = RAW_CMD_BAD;
+#endif
+          CommTest_UART_SendTextPatient(tuneBadMessage,
+                                        sizeof(tuneBadMessage) - 1U);
+        }
+        else if ((depthTuneQueueHandle == NULL) ||
+                 (xQueueOverwrite(depthTuneQueueHandle,
+                                  &depthTuneRequest) != pdPASS))
+        {
+#if APP_RAW_STREAM_ENABLED
+          logStatus = RAW_CMD_BUSY;
+#endif
+          CommTest_UART_SendTextPatient(tuneBusyMessage,
+                                        sizeof(tuneBusyMessage) - 1U);
+        }
+        else
+        {
+          liveDepthTune = depthTuneRequest;
+          SendDepthTuneMessage(&liveDepthTune);
+        }
       }
       else if (strcmp(command, "DSTAT") == 0)
       {
@@ -1210,6 +1304,36 @@ void StartUartTask(void *argument)
         CommTest_UART_SendText(strafeRightMessage,
                                sizeof(strafeRightMessage) - 1U);
       }
+      else if (ParseOmniCommand(command, omniValues, &omniValid))
+      {
+        if (!omniValid)
+        {
+#if APP_RAW_STREAM_ENABLED
+          logStatus = RAW_CMD_BAD;
+#endif
+          CommTest_UART_SendText(omniBadMessage, sizeof(omniBadMessage) - 1U);
+        }
+        else
+        {
+          verticalForceMode = 0;
+#if APP_VIDEO_MISSION_ENABLED
+          VideoMission_Clear();
+#endif
+          taskENTER_CRITICAL();
+          omniSurgePermille = (int16_t)(omniValues[0] * 10.0f);
+          omniSwayPermille = (int16_t)(omniValues[1] * 10.0f);
+          omniYawPermille = (int16_t)(omniValues[2] * 10.0f);
+          omniDurationMs = (uint32_t)(omniValues[3] * 1000.0f + 0.5f);
+          omniStartPending = 1U;
+          motionMode = (uint8_t)MOTION_MODE_OMNI;
+          motionMissionLatched = 1U;
+          cruiseAwaitDepthSettle = 0U;
+          yawTurnStartRequest = 0U;
+          headingHoldStartRequest = 1U;
+          taskEXIT_CRITICAL();
+          CommTest_UART_SendText(omniMessage, sizeof(omniMessage) - 1U);
+        }
+      }
       else if ((strcmp(command, "YAWDIR+") == 0) ||
                (strcmp(command, "YAWDIR-") == 0))
       {
@@ -1507,6 +1631,40 @@ static bool ParseVideoHardCodedCommand(const char *command, float *depth_m,
 }
 #endif
 
+/* OMNI <forward%> <side%> <turn%> <seconds>. Returns true for any OMNI line;
+ * *valid is false if a value is missing, extra or out of range. */
+static bool ParseOmniCommand(const char *command, float values[4],
+                             bool *valid)
+{
+  const char *p = &command[4];
+  uint8_t i;
+
+  *valid = false;
+  if ((strncmp(command, "OMNI", 4U) != 0) ||
+      ((command[4] != ' ') && (command[4] != '\0')))
+  {
+    return false;
+  }
+
+  for (i = 0U; i < 4U; ++i)
+  {
+    if ((*p != ' ') || (!ParseFloatToken(p, &values[i], &p)))
+    {
+      return true;
+    }
+  }
+
+  *valid = (*p == '\0') &&
+           (values[0] >= -100.0f) && (values[0] <= 100.0f) &&
+           (values[1] >= -100.0f) && (values[1] <= 100.0f) &&
+           (values[2] >= -100.0f) && (values[2] <= 100.0f) &&
+           (values[3] >= APP_OMNI_MIN_TIME_S) &&
+           (values[3] <= APP_OMNI_MAX_TIME_S) &&
+           ((values[0] != 0.0f) || (values[1] != 0.0f) ||
+            (values[2] != 0.0f));
+  return true;
+}
+
 /* Matches "NAME" or "NAME <degrees>"; deg_out keeps default when omitted. */
 static bool ParseTurnCommand(const char *command, const char *name,
                              float *deg_out)
@@ -1691,7 +1849,61 @@ static void SendDepthPidGainsMessage(float kp, float ki, float kd)
                      kd_x100 / 100, kd_x100 % 100);
   if (written > 0)
   {
-    CommTest_UART_SendText((const uint8_t *)message, (uint16_t)written);
+    CommTest_UART_SendTextPatient((const uint8_t *)message, (uint16_t)written);
+  }
+}
+
+/* "DTUNE" reads; "DTUNE h db dive rise" sets. False on a malformed line. */
+static bool ParseDepthTuneCommand(const char *command, bool *has_values,
+                                  DepthTuneRequest_t *values)
+{
+  const char *cursor = &command[5];
+
+  if ((*cursor != '\0') && (*cursor != ' '))
+  {
+    return false;
+  }
+  while (*cursor == ' ')
+  {
+    ++cursor;
+  }
+  if (*cursor == '\0')
+  {
+    *has_values = false;
+    return true;
+  }
+
+  *has_values = true;
+  if (!ParseFloatToken(cursor, &values->hover_permille, &cursor) ||
+      !ParseFloatToken(cursor, &values->deadband_m, &cursor) ||
+      !ParseFloatToken(cursor, &values->dive_boost_us, &cursor) ||
+      !ParseFloatToken(cursor, &values->rise_boost_us, &cursor))
+  {
+    return false;
+  }
+  while ((*cursor == ' ') || (*cursor == '\t'))
+  {
+    ++cursor;
+  }
+  return *cursor == '\0';
+}
+
+/* "DTUNE h=-350 db=0.040 dive=40 rise=120" (permille, m, us, us) */
+static void SendDepthTuneMessage(const DepthTuneRequest_t *values)
+{
+  char message[72];
+  const int hover = (int)(values->hover_permille +
+                          ((values->hover_permille >= 0.0f) ? 0.5f : -0.5f));
+  const int deadbandMm = (int)((values->deadband_m * 1000.0f) + 0.5f);
+  const int written = snprintf(
+      message, sizeof(message), "DTUNE h=%d db=%d.%03d dive=%d rise=%d\r\n",
+      hover, deadbandMm / 1000, deadbandMm % 1000,
+      (int)(values->dive_boost_us + 0.5f),
+      (int)(values->rise_boost_us + 0.5f));
+
+  if ((written > 0) && (written < (int)sizeof(message)))
+  {
+    CommTest_UART_SendTextPatient((const uint8_t *)message, (uint16_t)written);
   }
 }
 
@@ -2258,7 +2470,7 @@ static const char *ActiveModeName(bool motor_test, bool depth_hold)
 {
   static const char *const motionNames[] = {
     "idle", "fwd", "back", "turn", "strafe_left", "strafe_right", "cruise",
-    "cruise_back", "yawhold", "open_yaw", "pitchhold"
+    "cruise_back", "yawhold", "open_yaw", "pitchhold", "omni"
   };
   static const char *const videoNames[] = {
     "idle", "video_dive", "video_out", "video_turn180", "video_return",
@@ -2527,6 +2739,8 @@ static void StartControlSafetyTask(void *argument)
     .rise_boost_us = APP_DEPTH_HOLD_RISE_BOOST_US,
     .pwm_limit_us = APP_DEPTH_HOLD_PWM_LIMIT_US,
     .hover_bias_permille = (float)APP_DEPTH_HOLD_HOVER_BIAS_PERMILLE,
+    .overdepth_margin_m = APP_DEPTH_HOLD_OVERDEPTH_MARGIN_M,
+    .absolute_max_depth_m = APP_DEPTH_HOLD_ABSOLUTE_MAX_M,
     .heave_direction = APP_DEPTH_HOLD_HEAVE_DIRECTION
   };
   const YawControllerConfig_t yawControllerConfig = {
@@ -2570,6 +2784,7 @@ static void StartControlSafetyTask(void *argument)
   int16_t motionPitchPermille = 0;
 #endif
   uint32_t yawTurnStartMs = 0U;
+  uint32_t omniStartMs = 0U;
   uint32_t cruiseDepthSettleStartMs = 0U;
 #if APP_VIDEO_MISSION_ENABLED
   uint32_t videoLegStartMs = 0U;
@@ -2584,6 +2799,14 @@ static void StartControlSafetyTask(void *argument)
   float depthUpdatePeriodS;
   float yawUpdatePeriodS;
   int16_t depthHeavePermille = 0;
+  DepthTuneRequest_t depthTuneRequest;
+  DepthSensorStats_t depthSensorStats;
+  uint32_t depthSeenSampleMs = 0U;   /* newest sample already looked at */
+  uint32_t depthLastGoodMs = 0U;     /* newest sample the PID accepted */
+  uint32_t depthFrozenCount = 0U;
+  uint32_t depthFailsafeRaw = 0U;
+  uint8_t depthFailsafeGood = 0U;
+  bool depthHadSample = false;       /* PID ran at least once in this hold */
   int16_t motionYawPermille = 0;
   PidTuneRequest_t pidTuneRequest;
   bool yawTurnComplete = false;
@@ -2662,6 +2885,16 @@ static void StartControlSafetyTask(void *argument)
         liveDepthPidKi = pidTuneRequest.ki;
         liveDepthPidKd = pidTuneRequest.kd;
       }
+    }
+
+    if ((depthTuneQueueHandle != NULL) &&
+        (xQueueReceive(depthTuneQueueHandle, &depthTuneRequest, 0U) == pdPASS))
+    {
+      (void)DepthController_SetTuning(&depthController,
+                                      depthTuneRequest.hover_permille,
+                                      depthTuneRequest.deadband_m,
+                                      depthTuneRequest.dive_boost_us,
+                                      depthTuneRequest.rise_boost_us);
     }
 
     /* dstat clear (command, boot, or each new arm). */
@@ -2911,98 +3144,159 @@ static void StartControlSafetyTask(void *argument)
             COMM_COMMAND_DEPTH_HOLD_ENABLE) != 0U))
       {
 #if APP_DEPTH_HOLD_ENABLED
-        if (CommInterface_GetTelemetry(&telemetry, pdMS_TO_TICKS(10U)) &&
+        const bool telemetryOk =
+            CommInterface_GetTelemetry(&telemetry, pdMS_TO_TICKS(10U));
+        /* Signed ages: a sample can be slightly newer than nowMs. */
+        const bool sampleValid = telemetryOk &&
             ((telemetry.status_flags & COMM_STATUS_DEPTH_VALID) != 0U) &&
             (telemetry.depth_sample_at_ms != 0U) &&
-            ((nowMs - telemetry.depth_sample_at_ms) <=
-             APP_DEPTH_HOLD_SENSOR_STALE_MS))
-        {
-          if (telemetry.depth_sample_at_ms != lastDepthSampleMs)
-          {
-            if (lastDepthSampleMs == 0U)
-            {
-              depthUpdatePeriodS = 0.02f;
-            }
-            else
-            {
-              depthUpdatePeriodS =
-                  (float)(telemetry.depth_sample_at_ms - lastDepthSampleMs) /
-                  1000.0f;
-            }
+            ((int32_t)(nowMs - telemetry.depth_sample_at_ms) <=
+             (int32_t)APP_DEPTH_HOLD_SENSOR_STALE_MS);
+        const bool freshSample = sampleValid &&
+            (telemetry.depth_sample_at_ms != depthSeenSampleMs);
+        bool sensorFrozen;
+        bool logDepthPid = false;
 
-            if (!DepthController_Update(
-                    &depthController,
-                    (float)activeCommand.depth_setpoint_mm / 1000.0f,
-                    (float)telemetry.depth_mm / 1000.0f,
-                    depthUpdatePeriodS,
-                    &depthHeavePermille))
+        DepthSensorService_GetStats(&depthSensorStats);
+        sensorFrozen = depthHadSample &&
+            (depthSensorStats.frozen_event_count != depthFrozenCount);
+        depthFrozenCount = depthSensorStats.frozen_event_count;
+
+        if ((!depthController.failsafe_active) && depthHadSample &&
+            (sensorFrozen ||
+             ((!freshSample) &&
+              ((int32_t)(nowMs - depthLastGoodMs) >
+               (int32_t)APP_DEPTH_HOLD_SENSOR_STALE_MS))))
+        {
+          /* Depth lost: rise. The ROV is heavy, so zero thrust would sink and
+           * the last command could be a dive. If this hold never had a good
+           * sample (sensor missing at arm) the verticals stay at neutral. */
+          depthController.failsafe_active = true;
+          ++depthController.failsafe_events;
+          DepthController_Disable(&depthController);
+          lastDepthSampleMs = 0U;
+          depthFailsafeGood = 0U;
+          depthFailsafeRaw = g_raw_pressure;
+          depthHeavePermille =
+              (int16_t)(-APP_DEPTH_HOLD_FAILSAFE_RISE_PERMILLE *
+                        APP_DEPTH_HOLD_HEAVE_DIRECTION);
+          logDepthPid = true;
+        }
+        else if (depthController.failsafe_active)
+        {
+          if (freshSample)
+          {
+            /* A frozen sensor repeats the same raw value: not a good sample. */
+            const uint32_t rawNow = g_raw_pressure;
+            if (rawNow != depthFailsafeRaw)
             {
-              controlFault = true;
+              ++depthFailsafeGood;
             }
-            else
+            depthFailsafeRaw = rawNow;
+            depthLastGoodMs = telemetry.depth_sample_at_ms;
+            logDepthPid = true;
+            if (depthFailsafeGood >= APP_DEPTH_HOLD_FAILSAFE_GOOD_SAMPLES)
             {
-              lastDepthSampleMs = telemetry.depth_sample_at_ms;
+              depthController.failsafe_active = false;
             }
-            depthController.failsafe_active = false;
+          }
+          else if (sensorFrozen ||
+                   ((int32_t)(nowMs - depthLastGoodMs) >
+                    (int32_t)APP_DEPTH_HOLD_SENSOR_STALE_MS))
+          {
+            depthFailsafeGood = 0U;   /* good samples must be in a row */
+          }
+        }
+
+        if (freshSample)
+        {
+          depthSeenSampleMs = telemetry.depth_sample_at_ms;
+        }
+
+        if (freshSample && (!depthController.failsafe_active))
+        {
+          depthUpdatePeriodS = (lastDepthSampleMs == 0U) ? 0.02f :
+              ((float)(telemetry.depth_sample_at_ms - lastDepthSampleMs) /
+               1000.0f);
+
+          if (!DepthController_Update(
+                  &depthController,
+                  (float)activeCommand.depth_setpoint_mm / 1000.0f,
+                  (float)telemetry.depth_mm / 1000.0f,
+                  depthUpdatePeriodS,
+                  &depthHeavePermille))
+          {
+            /* Rejected: keep the last heave; no accepted sample for
+             * SENSOR_STALE_MS then starts the rise above. */
+            controlFault = true;
+            lastDepthSampleMs = 0U;
+          }
+          else
+          {
+            lastDepthSampleMs = telemetry.depth_sample_at_ms;
+            depthLastGoodMs = telemetry.depth_sample_at_ms;
+            depthHadSample = true;
+          }
+          logDepthPid = true;
+        }
+
 #if APP_RAW_STREAM_ENABLED
-            {
-              /* Old controller: P = PID part (us), I = dive/rise boost (us),
-               * D = 0, u = final heave permille. */
-              RawRecord_t rp;
-              rp.type = (uint8_t)RAW_REC_DEPTH_PID;
-              rp.u.pid.setpoint_mm = activeCommand.depth_setpoint_mm;
-              rp.u.pid.raw_mm = telemetry.depth_mm;
-              rp.u.pid.filtered_mm =
-                  (int32_t)(depthController.filtered_depth_m * 1000.0f);
-              rp.u.pid.velocity_mmps =
-                  (int16_t)(depthController.velocity_mps * 1000.0f);
-              rp.u.pid.p = (int16_t)depthController.p_permille;
-              rp.u.pid.i = (int16_t)depthController.integral_permille;
-              rp.u.pid.d = (int16_t)depthController.d_permille;
-              rp.u.pid.out = depthHeavePermille;
-              rp.u.pid.flags = 0U;
-              if (depthController.last_snapped)
-              {
-                rp.u.pid.flags |= RAW_PID_FLAG_SNAPPED;
-              }
-              if (controlFault)
-              {
-                rp.u.pid.flags |= RAW_PID_FLAG_REJECTED;
-              }
-              RawStream_Push(&rp);
-            }
-#endif
-          }
-
-          DepthStats_Tick(nowMs, !controlFault, telemetry.depth_mm, false);
-          if (!controlFault)
-          {
-            activeCommand.heave_permille = depthHeavePermille;
-            depthHoldActive = true;
-            PublishDepthDebug(
-                (float)activeCommand.depth_setpoint_mm / 1000.0f,
-                (float)telemetry.depth_mm / 1000.0f,
-                depthHeavePermille,
-                1U);
-          }
-        }
-        else
+        if (logDepthPid)
         {
-          /* Stale depth: keep last heave, do NOT kill the whole mission. */
-          if (!depthController.failsafe_active)
+          /* P = PID part (us), I = dive/rise boost (us), D = 0,
+           * u = final heave permille. Failsafe start and samples seen during
+           * it are logged too (flag bit1), over-depth is bit2. */
+          RawRecord_t rp;
+          rp.type = (uint8_t)RAW_REC_DEPTH_PID;
+          rp.u.pid.setpoint_mm = activeCommand.depth_setpoint_mm;
+          rp.u.pid.raw_mm = sampleValid ? telemetry.depth_mm : depthDbgMeasMm;
+          rp.u.pid.filtered_mm =
+              (int32_t)(depthController.filtered_depth_m * 1000.0f);
+          rp.u.pid.velocity_mmps =
+              (int16_t)(depthController.velocity_mps * 1000.0f);
+          rp.u.pid.p = (int16_t)depthController.p_permille;
+          rp.u.pid.i = (int16_t)depthController.integral_permille;
+          rp.u.pid.d = (int16_t)depthController.d_permille;
+          rp.u.pid.out = depthHeavePermille;
+          rp.u.pid.flags = 0U;
+          if (depthController.failsafe_active)
           {
-            depthController.failsafe_active = true;   /* dstat counter only */
-            ++depthController.failsafe_events;
+            rp.u.pid.flags |= RAW_PID_FLAG_FAILSAFE;
           }
-          DepthStats_Tick(nowMs, false, 0, true);
-          activeCommand.heave_permille = depthHeavePermille;
-          depthHoldActive = (depthHeavePermille != 0) || depthMissionLatched;
-          PublishDepthDebug(
-              (float)activeCommand.depth_setpoint_mm / 1000.0f,
-              (float)depthDbgMeasMm / 1000.0f,
-              depthHeavePermille,
-              depthHoldActive ? 1U : 0U);
+          else
+          {
+            if (depthController.last_snapped)
+            {
+              rp.u.pid.flags |= RAW_PID_FLAG_SNAPPED;
+            }
+            if (depthController.overdepth_active)
+            {
+              rp.u.pid.flags |= RAW_PID_FLAG_OVERDEPTH;
+            }
+          }
+          if (controlFault)
+          {
+            rp.u.pid.flags |= RAW_PID_FLAG_REJECTED;
+          }
+          RawStream_Push(&rp);
         }
+#endif
+
+        if (telemetryOk)
+        {
+          DepthStats_Tick(nowMs, sampleValid && (!controlFault),
+                          telemetry.depth_mm,
+                          depthController.failsafe_active);
+        }
+        activeCommand.heave_permille = depthHeavePermille;
+        depthHoldActive = sampleValid || (depthHeavePermille != 0) ||
+                          depthMissionLatched;
+        PublishDepthDebug(
+            (float)activeCommand.depth_setpoint_mm / 1000.0f,
+            sampleValid ? ((float)telemetry.depth_mm / 1000.0f) :
+                          ((float)depthDbgMeasMm / 1000.0f),
+            depthHeavePermille,
+            depthHoldActive ? 1U : 0U);
 #else
         /* Depth hold compiled out — ignore quietly. */
 #endif
@@ -3012,6 +3306,9 @@ static void StartControlSafetyTask(void *argument)
         DepthController_Disable(&depthController);
         lastDepthSampleMs = 0U;
         depthHeavePermille = 0;
+        depthController.failsafe_active = false;
+        depthHadSample = false;
+        depthSeenSampleMs = 0U;
         /* Until depth-hold is armed from the laptop, keep heave neutral too. */
         activeCommand.heave_permille = 0;
         PublishDepthDebug(0.0f, 0.0f, 0, 0U);
@@ -3040,7 +3337,47 @@ static void StartControlSafetyTask(void *argument)
           (motionMode != (uint8_t)MOTION_MODE_OFF) &&
           ((activeCommand.control_flags & COMM_COMMAND_ARM_REQUEST) != 0U))
       {
+        int16_t omniSurge = 0;
+        int16_t omniSway = 0;
+        int16_t omniYaw = 0;
+        bool omniDone = false;
+
         activeCommand.sway_permille = 0;
+
+        /* Timed here, not on the laptop, so a Bluetooth drop cannot leave the
+         * ROV driving. A new OMNI line restarts the clock. */
+        taskENTER_CRITICAL();
+        if (motionMode == (uint8_t)MOTION_MODE_OMNI)
+        {
+          if (omniStartPending != 0U)
+          {
+            omniStartPending = 0U;
+            omniStartMs = nowMs;
+          }
+          if ((nowMs - omniStartMs) >= omniDurationMs)
+          {
+            motionMode = (uint8_t)MOTION_MODE_OFF;
+            motionMissionLatched = 0U;
+            headingHoldStartRequest = 0U;
+            omniDone = true;
+          }
+          else
+          {
+            omniSurge = omniSurgePermille;
+            omniSway = omniSwayPermille;
+            omniYaw = omniYawPermille;
+          }
+        }
+        taskEXIT_CRITICAL();
+
+        if (omniDone)
+        {
+          YawController_Cancel(&yawController);
+          motionYawPermille = 0;
+          lastYawUpdateMs = 0U;
+          PublishYawDebug(0.0f, 0.0f, 0.0f, 0, 0U);
+          CommTest_UART_SendText((const uint8_t *)"OMNI DONE\r\n", 11U);
+        }
 
         if ((motionMode == (uint8_t)MOTION_MODE_FORWARD) ||
             (motionMode == (uint8_t)MOTION_MODE_BACKWARD))
@@ -3098,7 +3435,26 @@ static void StartControlSafetyTask(void *argument)
           }
           PublishYawDebug(0.0f, yawDegLog, 0.0f, openYawCmd, 1U);
         }
+        else if ((motionMode == (uint8_t)MOTION_MODE_OMNI) && (omniYaw != 0))
+        {
+          /* Turning while moving: open-loop yaw, no heading lock. */
+          float yawDegLog = 0.0f;
+
+          YawController_Cancel(&yawController);
+          lastYawUpdateMs = 0U;
+          activeCommand.surge_permille = omniSurge;
+          activeCommand.sway_permille = omniSway;
+          activeCommand.yaw_permille = omniYaw;
+          motionYawPermille = omniYaw;
+          if (CommInterface_GetTelemetry(&telemetry, pdMS_TO_TICKS(10U)) &&
+              ((telemetry.status_flags & COMM_STATUS_YAW_VALID) != 0U))
+          {
+            yawDegLog = (float)telemetry.yaw_cdeg / 100.0f;
+          }
+          PublishYawDebug(0.0f, yawDegLog, 0.0f, omniYaw, 1U);
+        }
         else if ((motionMode == (uint8_t)MOTION_MODE_CRUISE) ||
+                 (motionMode == (uint8_t)MOTION_MODE_OMNI) ||
                  (motionMode == (uint8_t)MOTION_MODE_CRUISE_BACK) ||
                  (motionMode == (uint8_t)MOTION_MODE_STRAFE_LEFT) ||
                  (motionMode == (uint8_t)MOTION_MODE_STRAFE_RIGHT) ||
@@ -3209,6 +3565,11 @@ static void StartControlSafetyTask(void *argument)
             activeCommand.surge_permille =
                 cruiseReady ? (int16_t)(-APP_MOTION_SURGE_PERMILLE) : 0;
           }
+          else if (motionMode == (uint8_t)MOTION_MODE_OMNI)
+          {
+            activeCommand.surge_permille = omniSurge;
+            activeCommand.sway_permille = omniSway;
+          }
           else if (motionMode == (uint8_t)MOTION_MODE_HEADING_HOLD)
           {
             /* Yaw PID only — keep surge/sway at zero for home tuning. */
@@ -3291,6 +3652,7 @@ static void StartControlSafetyTask(void *argument)
               lastYawUpdateMs = nowMs;
               /* Cruise: limit yaw authority so a bad correction cannot spin. */
               if (((motionMode == (uint8_t)MOTION_MODE_CRUISE) ||
+                   (motionMode == (uint8_t)MOTION_MODE_OMNI) ||
                    (motionMode == (uint8_t)MOTION_MODE_CRUISE_BACK)) &&
                   (motionYawPermille > (int16_t)APP_CRUISE_YAW_CMD_LIMIT_PERMILLE))
               {
@@ -3298,6 +3660,7 @@ static void StartControlSafetyTask(void *argument)
                     (int16_t)APP_CRUISE_YAW_CMD_LIMIT_PERMILLE;
               }
               else if (((motionMode == (uint8_t)MOTION_MODE_CRUISE) ||
+                        (motionMode == (uint8_t)MOTION_MODE_OMNI) ||
                         (motionMode == (uint8_t)MOTION_MODE_CRUISE_BACK)) &&
                        (motionYawPermille <
                         (int16_t)(-APP_CRUISE_YAW_CMD_LIMIT_PERMILLE)))

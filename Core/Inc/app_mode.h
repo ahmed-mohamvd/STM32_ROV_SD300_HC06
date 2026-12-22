@@ -34,6 +34,11 @@
 #define APP_MOTION_SURGE_PERMILLE      550
 /* Open-loop strafe (sideways) for LEFT/RIGHT strafe tests (permille). */
 #define APP_MOTION_SWAY_PERMILLE       450
+/* OMNI <forward%> <side%> <turn%> <seconds>: all horizontal axes at once.
+ * + = forward / right / turn right. Always timed on the STM32, so the move
+ * ends by itself even if Bluetooth drops. Depth hold keeps running. */
+#define APP_OMNI_MIN_TIME_S            0.5f
+#define APP_OMNI_MAX_TIME_S            60.0f
 /* Keep mag yaw locked while surging/strafing so thruster imbalance does not drift. */
 #define APP_MOTION_HEADING_HOLD_ENABLED 1U
 /* Any motion mode (fwd/cruise/yawhold/…) keeps running if Bluetooth drops.
@@ -146,32 +151,38 @@
  * Classic depth PID (same units as bare-metal PIDGainInit):
  *   PIDGainInit(ts, sat=1, ke=1, ku=100, kp, ki, kd, kn=10)
  * then u_us = out*2 +/- boost, clamp +/-pwm_limit.
- * Tune live with: pid 0.2 0.0 0.0  (floats, max 50)
+ * Tune live with: pid 2.0 0.0 0.0  (floats, max 50)
+ * and: dtune <hover_permille> <deadband_m> <dive_boost_us> <rise_boost_us>
  */
 /* Shown by pid / dstat / ver so you can confirm what is flashed. */
-#define APP_FW_VERSION_NAME                     "olddepth-jlog2"
-#define APP_DEPTH_HOLD_KP                       0.2f
+#define APP_FW_VERSION_NAME                     "olddepth-hover1-omni"
+#define APP_DEPTH_HOLD_KP                       2.0f
 #define APP_DEPTH_HOLD_KI                       0.0f
-#define APP_DEPTH_HOLD_KD                       0.0f
+#define APP_DEPTH_HOLD_KD                       0.7f
 #define APP_DEPTH_HOLD_KE                       1.0f
 #define APP_DEPTH_HOLD_KU                     100.0f
 #define APP_DEPTH_HOLD_SAT                      1.0f
 #define APP_DEPTH_HOLD_KN                      10.0f
 #define APP_DEPTH_HOLD_SAMPLE_TIME_S            0.02f
-/* New floating hull: dive needs real thrust (buoyancy fights descent).
- * Old heavy hull used weak dive + strong rise + upward hover bias. */
-#define APP_DEPTH_HOLD_PWM_BOOST_US           140.0f
-/* Rise boost can stay milder — positive buoyancy helps go up. */
-#define APP_DEPTH_HOLD_RISE_BOOST_US           80.0f
+/* Pool logs of 2026-12-18: the ROV is HEAVY once submerged, so the dive boost
+ * is small and the rise boost large. Starting guesses; tune with dtune. */
+#define APP_DEPTH_HOLD_PWM_BOOST_US            40.0f
+#define APP_DEPTH_HOLD_RISE_BOOST_US          120.0f
 #define APP_DEPTH_HOLD_PWM_LIMIT_US           300.0f
 /*
  * Hover bias only applied when depth error is inside the deadband.
  * Sign with HEAVE_DIRECTION=+1:
- *   negative = upward bias (old heavy ROV)
+ *   negative = upward bias (ROV heavy when submerged)
  *   positive = downward / dive bias (floating ROV — stay submerged)
  *   0        = no constant bias
+ * -350 permille = 105 us up.
  */
-#define APP_DEPTH_HOLD_HOVER_BIAS_PERMILLE    (250)
+#define APP_DEPTH_HOLD_HOVER_BIAS_PERMILLE    (-350)
+/* Deeper than target + this: never push down, always push up at least with the
+ * rise boost (zero thrust would let a heavy ROV keep sinking). */
+#define APP_DEPTH_HOLD_OVERDEPTH_MARGIN_M       0.30f
+/* Deeper than this, whatever the target: full rise. */
+#define APP_DEPTH_HOLD_ABSOLUTE_MAX_M           2.0f
 /* Light LPF only used if APP_KALMAN_ENABLED is 0. */
 #define APP_DEPTH_HOLD_MEASUREMENT_TAU_S        0.12f
 /* Ignore depth error inside this band so zero-noise does not spin thrusters. */
@@ -191,7 +202,11 @@
 /* Effectively no slew: heave tracks PID immediately. */
 #define APP_DEPTH_HOLD_OUTPUT_RATE_PER_S     20000.0f
 #define APP_DEPTH_HOLD_MAX_SETPOINT_M           5.0f
-#define APP_DEPTH_HOLD_SENSOR_STALE_MS         500U
+/* No good depth sample for this long (or frozen sensor): rise instead of
+ * holding the last command; back to PID after this many good samples. */
+#define APP_DEPTH_HOLD_SENSOR_STALE_MS         300U
+#define APP_DEPTH_HOLD_FAILSAFE_RISE_PERMILLE  600
+#define APP_DEPTH_HOLD_FAILSAFE_GOOD_SAMPLES   5U
 
 /* +1 / -1 flips vertical thruster direction for depth hold.
  * +1 (verified in the pool): positive heave = dive, so the ROV descends when

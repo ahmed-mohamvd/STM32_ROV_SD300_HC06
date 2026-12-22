@@ -84,7 +84,7 @@ class GuiState:
                 except Exception as error:
                     print(f"COMMAND FAILED ({line}): {error}")
             if word in ("left", "right", "yaw180", "forward", "fwd", "backward",
-                        "back", "strafe", "cruise", "cruiseback", "startvideo",
+                        "back", "strafe", "omni", "cruise", "cruiseback", "startvideo",
                         "video", "starsvideo", "videohardcoded", "video_hardcoded",
                         "videohc", "yawhold", "heading", "mstop", "estop",
                         "disarm"):

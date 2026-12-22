@@ -42,6 +42,8 @@ bool DepthController_Init(DepthController_t *controller,
       (config->pwm_limit_us <= 0.0f) ||
       (config->hover_bias_permille < -1000.0f) ||
       (config->hover_bias_permille > 1000.0f) ||
+      (config->overdepth_margin_m <= 0.0f) ||
+      (config->absolute_max_depth_m <= 0.0f) ||
       (config->kp < 0.0f) || (config->ki < 0.0f) || (config->kd < 0.0f) ||
       (config->ke <= 0.0f) || (config->ku <= 0.0f) ||
       (config->sat <= 0.0f) || (config->kn < 0.0f) ||
@@ -106,6 +108,31 @@ bool DepthController_SetPidGains(DepthController_t *controller,
   return true;
 }
 
+bool DepthController_SetTuning(DepthController_t *controller,
+                               float hover_bias_permille,
+                               float error_deadband_m,
+                               float dive_boost_us,
+                               float rise_boost_us)
+{
+  /* Written as !(in range) so a NaN is refused too. */
+  if ((controller == NULL) ||
+      !((hover_bias_permille >= -1000.0f) && (hover_bias_permille <= 1000.0f)) ||
+      !((error_deadband_m >= 0.0f) && (error_deadband_m <= 0.5f)) ||
+      !((dive_boost_us >= 0.0f) &&
+        (dive_boost_us <= controller->config.pwm_limit_us)) ||
+      !((rise_boost_us >= 0.0f) &&
+        (rise_boost_us <= controller->config.pwm_limit_us)))
+  {
+    return false;
+  }
+
+  controller->config.hover_bias_permille = hover_bias_permille;
+  controller->config.error_deadband_m = error_deadband_m;
+  controller->config.pwm_boost_us = dive_boost_us;
+  controller->config.rise_boost_us = rise_boost_us;
+  return true;
+}
+
 void DepthController_GetPidGains(const DepthController_t *controller,
                                  float *kp,
                                  float *ki,
@@ -141,6 +168,7 @@ void DepthController_Disable(DepthController_t *controller)
   controller->out_depth = 0.0f;
   controller->err_depth = 0.0f;
   controller->active = false;
+  controller->overdepth_active = false;
   controller->filter_initialized = false;
 #if APP_KALMAN_ENABLED
   Kalman1D_Reset(&controller->depth_kalman);
@@ -250,13 +278,12 @@ bool DepthController_Update(DepthController_t *controller,
 
   /*
    * Mapping: u_depth = out * 2, then dive/rise boost, clamp to pwm_limit_us.
-   * Floating hull: dive boost is strong; hover bias (if any) is ON-TARGET only
-   * so it does not fight the dive command while descending.
+   * Hover bias is ON-TARGET only (inside the deadband).
    * Convert us → heave permille (1000‰ ≈ pwm_limit_us).
    */
   if (depthErrorM == 0.0f)
   {
-    /* On target: hold with hover bias only (dive bias if positively buoyant). */
+    /* On target: hold with hover bias only (- = up for a heavy ROV). */
     controller->out_depth = 0.0f;
     requestedPermille = controller->config.hover_bias_permille;
     controller->p_permille = 0.0f;
@@ -269,13 +296,11 @@ bool DepthController_Update(DepthController_t *controller,
     controller->integral_permille = 0.0f;
     if (u_depth > 0)
     {
-      /* Dive: full boost — buoyancy fights going down. */
       u_depth += (int)controller->config.pwm_boost_us;
       controller->integral_permille = controller->config.pwm_boost_us;
     }
     else if (u_depth < 0)
     {
-      /* Rise: milder boost — buoyancy helps. */
       u_depth -= (int)controller->config.rise_boost_us;
       controller->integral_permille = -controller->config.rise_boost_us;
     }
@@ -293,6 +318,38 @@ bool DepthController_Update(DepthController_t *controller,
     requestedPermille =
         ((float)u_depth * 1000.0f) / controller->config.pwm_limit_us;
     /* Do NOT add hover bias while chasing — that canceled dive on the float hull. */
+  }
+
+  /* Too-deep safety. "Up" is negative heave times heave_direction. */
+  {
+    const float direction = (float)controller->config.heave_direction;
+    float downPermille = requestedPermille * direction;
+    const bool tooDeep =
+        controller->filtered_depth_m >
+        (setpoint_m + controller->config.overdepth_margin_m);
+    const bool belowAbsolute =
+        controller->filtered_depth_m > controller->config.absolute_max_depth_m;
+
+    if (belowAbsolute)
+    {
+      downPermille = -1000.0f;
+    }
+    else if (tooDeep)
+    {
+      const float minimumRise = (controller->config.rise_boost_us * 1000.0f) /
+                                controller->config.pwm_limit_us;
+      if (downPermille > -minimumRise)
+      {
+        downPermille = -minimumRise;
+      }
+    }
+    requestedPermille = downPermille * direction;
+
+    if ((tooDeep || belowAbsolute) && (!controller->overdepth_active))
+    {
+      ++controller->overdepth_events;
+    }
+    controller->overdepth_active = tooDeep || belowAbsolute;
   }
 
   if ((controller->output_permille * requestedPermille) < 0.0f)
@@ -340,6 +397,8 @@ uint8_t DepthController_RunSelfTest(void)
     .rise_boost_us = 80.0f,
     .pwm_limit_us = 300.0f,
     .hover_bias_permille = 0.0f,
+    .overdepth_margin_m = 0.3f,
+    .absolute_max_depth_m = 2.0f,
     .heave_direction = 1
   };
   int16_t heave;
@@ -366,6 +425,16 @@ uint8_t DepthController_RunSelfTest(void)
   if (DepthController_Update(&controller, 40.0f, 0.0f, 0.02f, &heave))
   {
     return 4U;
+  }
+
+  /* Below the absolute limit it must rise even when the target is deeper. */
+  DepthController_Disable(&controller);
+  config.heave_direction = 1;
+  if ((!DepthController_Init(&controller, &config)) ||
+      (!DepthController_Update(&controller, 3.0f, 2.2f, 0.02f, &heave)) ||
+      (heave >= 0))
+  {
+    return 5U;
   }
 
   return 0U;

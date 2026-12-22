@@ -39,6 +39,10 @@ typedef struct
   float pwm_limit_us;
   /* On-target heave bias only (permille). +dive / -rise with HEAVE_DIRECTION=+1. */
   float hover_bias_permille;
+  /* Deeper than setpoint + margin: no push-down, at least the rise boost. */
+  float overdepth_margin_m;
+  /* Deeper than this: full rise, whatever the setpoint. */
+  float absolute_max_depth_m;
   int8_t heave_direction;
 } DepthControllerConfig_t;
 
@@ -61,8 +65,8 @@ typedef struct
   float d_permille;              /* RP "D": always 0 in the old logic */
   bool last_snapped;             /* last update snapped filter to raw */
   bool failsafe_active;          /* set by freertos.c while depth is stale */
-  bool overdepth_active;         /* always false (no overdepth rule here) */
-  uint32_t overdepth_events;     /* always 0 */
+  bool overdepth_active;         /* over-depth rule acts on this update */
+  uint32_t overdepth_events;     /* times the over-depth rule started */
   uint32_t failsafe_events;      /* stale-depth episodes (freertos.c) */
 } DepthController_t;
 
@@ -72,6 +76,12 @@ bool DepthController_SetPidGains(DepthController_t *controller,
                                  float kp,
                                  float ki,
                                  float kd);
+/* Live dtune values. Returns false (nothing changed) if out of range. */
+bool DepthController_SetTuning(DepthController_t *controller,
+                               float hover_bias_permille,
+                               float error_deadband_m,
+                               float dive_boost_us,
+                               float rise_boost_us);
 void DepthController_GetPidGains(const DepthController_t *controller,
                                  float *kp,
                                  float *ki,
