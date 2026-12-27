@@ -1,0 +1,28 @@
+# DRY BENCH, robot out of water, PROPS CLEAR OF HANDS. ~75 s.
+# Finds electrical noise: do depth/IMU readings spike when an ESC/motor runs?
+# Each mN+ spins one thruster for 2.5 s. Analyze afterwards: rov analyze
+new bench_noise
+raw on
+clear
+wait 15
+mark baseline done - pulsing motors one by one
+arm
+m1+
+wait 4
+m2+
+wait 4
+m3+
+wait 4
+m4+
+wait 4
+m5+
+wait 4
+m6+
+wait 4
+m7+
+wait 4
+m8+
+wait 4
+disarm
+mark motors done - quiet tail
+wait 10

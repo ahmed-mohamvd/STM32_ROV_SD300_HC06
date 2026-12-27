@@ -39,6 +39,8 @@ bool Movement_Compute(const ControlCommand_t *command,
                       MotorOutputs_t *outputs);
 void Movement_LimitPwmDelta(MotorOutputs_t *outputs,
                             uint16_t maximum_delta_us);
+void Movement_LimitVerticalPwm(MotorOutputs_t *outputs,
+                               uint16_t maximum_delta_us);
 void Movement_Apply(const MotorOutputs_t *outputs);
 bool Movement_StartPwmNeutral(void);
 uint8_t Movement_RunSelfTest(void);

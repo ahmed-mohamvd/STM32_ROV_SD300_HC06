@@ -1,0 +1,17 @@
+# POOL: depth 0.5 m + heading hold 40 s (no surge). Push the hull off heading
+# by hand (or watch it alone) to see yaw PID response and heading spikes.
+new yaw_hold
+raw on
+yawpid
+clear
+arm
+depth 0.5
+wait 15
+mark yawhold on
+yawhold on
+wait 40
+mstop
+mark surfacing
+depth 0
+wait 10
+disarm

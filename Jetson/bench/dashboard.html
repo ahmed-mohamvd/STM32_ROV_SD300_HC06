@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ROV PID bench</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#2a2f3a; --text:#e6e8ec; --mut:#8b93a1;
+          --blue:#4c9aff; --orange:#ff9f43; --green:#2ecc71; --red:#ff5c5c; --violet:#b48cff; --yellow:#f1c40f; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:13px/1.4 system-ui, sans-serif; }
+  header { display:flex; gap:12px; align-items:center; padding:8px 12px; background:var(--panel);
+           border-bottom:1px solid var(--line); position:sticky; top:0; z-index:2; flex-wrap:wrap; }
+  #estop { background:var(--red); color:#fff; border:0; font-weight:700; font-size:18px; padding:10px 26px;
+           border-radius:8px; cursor:pointer; }
+  .pill { padding:3px 9px; border-radius:99px; background:#222733; color:var(--mut); white-space:nowrap; }
+  .ok { color:var(--green); } .bad { color:var(--red); } .warn { color:var(--yellow); }
+  main { display:grid; grid-template-columns: 1fr 360px; gap:10px; padding:10px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  .card h3 { margin:0 0 4px; font-size:12px; color:var(--mut); font-weight:600; letter-spacing:.03em; }
+  canvas { width:100%; height:190px; display:block; }
+  .legend span { margin-right:10px; font-size:11px; }
+  .legend i { display:inline-block; width:10px; height:3px; margin-right:4px; vertical-align:middle; }
+  button { background:#262c38; color:var(--text); border:1px solid var(--line); border-radius:6px;
+           padding:6px 10px; cursor:pointer; }
+  button:hover { border-color:var(--blue); }
+  input { background:#0c0e12; color:var(--text); border:1px solid var(--line); border-radius:6px;
+          padding:5px 7px; width:70px; }
+  .row { display:flex; gap:6px; align-items:center; margin:6px 0; flex-wrap:wrap; }
+  #log { height:260px; overflow:auto; font:11px/1.35 ui-monospace, monospace; white-space:pre-wrap; }
+  #log .spike { color:var(--red); } #log .stm32 { color:var(--violet); } #log .mark { color:var(--yellow); }
+  #log .safety { color:var(--red); font-weight:700; } #log .tune { color:var(--green); }
+  #reply { font:11px ui-monospace, monospace; color:var(--mut); min-height:2.6em; white-space:pre-wrap; }
+  .big { font-size:20px; font-weight:600; }
+  .stats { display:grid; grid-template-columns:1fr 1fr; gap:4px 10px; }
+  @media (max-width: 1000px) { main { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <button id="estop" title="Emergency stop (also: Esc key)">ESTOP</button>
+  <span id="link" class="pill">link ?</span>
+  <span id="mode" class="pill">mode ?</span>
+  <span id="calib" class="pill">IMU calib ?</span>
+  <span id="spk" class="pill">spikes ?</span>
+  <span id="sess" class="pill" style="max-width:40vw;overflow:hidden;text-overflow:ellipsis">session ?</span>
+  <span style="flex:1"></span>
+  <label class="pill">window
+    <select id="win" style="background:transparent;color:inherit;border:0">
+      <option value="20">20 s</option><option value="60" selected>60 s</option><option value="180">3 min</option>
+    </select></label>
+</header>
+<main>
+  <section style="display:grid;gap:10px">
+    <div class="card"><h3>DEPTH (m, down is down) · raw sensor vs filtered PID input vs setpoint</h3>
+      <canvas id="cDepth"></canvas><div class="legend" id="lDepth"></div></div>
+    <div class="card"><h3>DEPTH PID TERMS (permille, + = push down)</h3>
+      <canvas id="cPid"></canvas><div class="legend" id="lPid"></div></div>
+    <div class="card"><h3>IMU ATTITUDE (deg)</h3>
+      <canvas id="cImu"></canvas><div class="legend" id="lImu"></div></div>
+    <div class="card"><h3>GYRO Z (dps) · MAG |B| (uT) — |B| moving with thrusters = magnetic interference</h3>
+      <canvas id="cGyro"></canvas><div class="legend" id="lGyro"></div></div>
+    <div class="card"><h3>THRUSTER PWM (us)</h3>
+      <canvas id="cMot"></canvas><div class="legend" id="lMot"></div></div>
+  </section>
+  <aside style="display:grid;gap:10px;align-content:start">
+    <div class="card">
+      <h3>NOW</h3>
+      <div class="stats">
+        <div>depth <div class="big" id="vDepth">–</div></div>
+        <div>error <div class="big" id="vErr">–</div></div>
+        <div>heading <div class="big" id="vHdg">–</div></div>
+        <div>output u <div class="big" id="vU">–</div></div>
+      </div>
+      <div id="vMore" style="color:var(--mut);font-size:11px;margin-top:6px"></div>
+    </div>
+    <div class="card">
+      <h3>SAFETY / MODE</h3>
+      <div class="row"><button data-c="clear">clear</button><button data-c="arm">arm</button>
+        <button data-c="disarm">disarm</button><button data-c="mstop">mstop</button><button data-c="vstop">vstop</button></div>
+      <div class="row">depth <input id="iDepth" value="0.50"> m
+        <button id="bDepth">go (hold on)</button><button data-c="hold off">hold off</button></div>
+    </div>
+    <div class="card" id="teleCard">
+      <h3>KEYBOARD CONTROL (tethered, TELEOP firmware)</h3>
+      <div class="row"><button id="bTele">turn on</button>
+        forward <select id="telePct" style="background:#0c0e12;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:5px">
+          <option>10</option><option>15</option><option selected>20</option><option>25</option><option>30</option>
+          <option>40</option><option>50</option><option>60</option><option>70</option></select> %
+        strafe <select id="teleStr" style="background:#0c0e12;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:5px">
+          <option>15</option><option>20</option><option selected>30</option><option>40</option><option>50</option><option>60</option><option>70</option></select> %
+        <span id="teleStat" class="pill">off</span></div>
+      <div id="teleKeys" class="big" style="min-height:28px;color:var(--mut)">–</div>
+      <div style="color:var(--mut);font-size:11px">Hold: <b>W/S</b> forward/back · <b>A/D</b> strafe left/right · <b>Q/E</b> turn left/right (30% at most).
+        Release = stop. Hold <b>R/F</b> up/down; release = stay at that depth. Tap <b>T/G</b> 5 cm up/down.<br><b>SPACE = ESTOP</b>. Leaving this tab stops the robot.</div>
+    </div>
+    <div class="card">
+      <h3>DEPTH PID (live, lost on reboot)</h3>
+      <div class="row">Kp <input id="kp" value="2.0"> Ki <input id="ki" value="0.05"> Kd <input id="kd" value="1.5"></div>
+      <div class="row"><button id="bPid">send pid</button><button data-c="pid">read</button>
+        <button data-c="dtune">read dtune</button><button data-c="dstat">dstat</button></div>
+      <h3 style="margin-top:8px">YAW PID</h3>
+      <div class="row">Kp <input id="ykp" value="0.05"> Ki <input id="yki" value="0"> Kd <input id="ykd" value="0"></div>
+      <div class="row"><button id="bYpid">send yawpid</button><button data-c="yawpid">read</button>
+        <button data-c="yawhold on">yawhold on</button><button data-c="mstop">off</button></div>
+    </div>
+    <div class="card">
+      <h3>LINK TEST (Black Pill LED)</h3>
+      <div class="row"><button data-c="led on">LED on</button><button data-c="led off">LED off</button>
+        <button data-c="led blink">LED blink</button><button data-c="ping">ping</button></div>
+      <div style="color:var(--mut);font-size:11px">The blue LED on the Black Pill should change and the reply below
+        should say LED ON / LED OFF / PONG. No reply = the UART link is down.</div>
+    </div>
+    <div class="card">
+      <h3>MARK / COMMAND</h3>
+      <div class="row"><input id="iMark" style="width:200px" placeholder="what are you doing now?">
+        <button id="bMark">mark</button></div>
+      <div class="row"><input id="iCmd" style="width:200px" placeholder="any rov command, e.g. dtune">
+        <button id="bCmd">send</button></div>
+      <div id="reply"></div>
+    </div>
+    <div class="card"><h3>LAST RUN (auto-analysed when a plan ends)</h3>
+      <div id="lastRun" style="font:11px/1.4 ui-monospace,monospace;white-space:pre-wrap;max-height:260px;overflow:auto;color:var(--mut)">no run yet</div>
+      <div class="row"><select id="planSel" style="background:#0c0e12;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:5px">
+        <option>depth_steps</option><option>depth_hold</option><option>yaw_hold</option><option>bench_noise</option></select>
+        <button id="bPlan">start plan</button><button data-c="estop">abort</button></div>
+      <div id="planStat" style="font-size:11px;color:var(--yellow)"></div>
+    </div>
+    <div class="card"><h3>EVENTS (commands, STM32 replies, spike alerts)</h3><div id="log"></div></div>
+  </aside>
+</main>
+<script>
+const C = {blue:'#4c9aff', orange:'#ff9f43', green:'#2ecc71', red:'#ff5c5c', violet:'#b48cff',
+           yellow:'#f1c40f', cyan:'#33d1c6', pink:'#ff7eb6', grey:'#8b93a1'};
+const MAXPTS = 20000;
+const S = {};                     // series name -> [[t,v],...]
+function push(name, t, v) {
+  if (v === undefined || v === null || Number.isNaN(v)) return;
+  const a = S[name] || (S[name] = []); a.push([t, v]); if (a.length > MAXPTS) a.splice(0, a.length - MAXPTS);
+}
+const MARKS = [];                 // [t, color]
+let since = 0, lastEvent = 0;
+
+const charts = {
+  cDepth: {inv:true, lines:[['z raw','z',C.blue],['filtered','f',C.orange],['setpoint','sp',C.green]]},
+  cPid:   {lines:[['P','P',C.blue],['I','I',C.green],['D','D',C.violet],['u out','u',C.orange]], zero:true},
+  cImu:   {lines:[['heading','h',C.blue],['roll','r',C.orange],['pitch','p',C.green]]},
+  cGyro:  {lines:[['gyro z','gz',C.blue],['|B|','B',C.red]], zero:true},
+  cMot:   {lines:[1,2,3,4,5,6,7,8].map((i,k)=>['m'+i,'m'+i,[C.blue,C.orange,C.green,C.violet,C.cyan,C.pink,C.yellow,C.grey][k]])},
+};
+for (const [id, cfg] of Object.entries(charts)) {
+  document.getElementById('l' + id.slice(1)).innerHTML =
+    cfg.lines.map(([n,,c]) => `<span><i style="background:${c}"></i>${n}</span>`).join('');
+}
+
+function draw(id) {
+  const cfg = charts[id], cv = document.getElementById(id), dpr = window.devicePixelRatio || 1;
+  const W = cv.clientWidth, H = cv.clientHeight;
+  if (cv.width !== W * dpr) { cv.width = W * dpr; cv.height = H * dpr; }
+  const g = cv.getContext('2d'); g.setTransform(dpr,0,0,dpr,0,0); g.clearRect(0,0,W,H);
+  const win = +document.getElementById('win').value, now = Date.now() / 1000, t0 = now - win;
+  let lo = Infinity, hi = -Infinity;
+  const vis = cfg.lines.map(([, k]) => (S[k] || []).filter(p => p[0] >= t0));
+  vis.forEach(a => a.forEach(p => { if (p[1] < lo) lo = p[1]; if (p[1] > hi) hi = p[1]; }));
+  if (cfg.zero) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
+  if (!isFinite(lo)) { g.fillStyle = C.grey; g.fillText('no data yet', 40, H / 2); return; }
+  if (hi - lo < 1e-6) { hi += 1; lo -= 1; }
+  const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
+  const L = 52, R = 8, T = 6, B = 18;
+  const X = t => L + (t - t0) / win * (W - L - R);
+  const Y = v => { const y = (v - lo) / (hi - lo); return cfg.inv ? T + y * (H - T - B) : H - B - y * (H - T - B); };
+  g.strokeStyle = '#2a2f3a'; g.fillStyle = C.grey; g.font = '10px system-ui'; g.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const v = lo + (hi - lo) * i / 4, y = Y(v);
+    g.beginPath(); g.moveTo(L, y); g.lineTo(W - R, y); g.stroke();
+    g.fillText(Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(2), 4, y + 3);
+  }
+  for (let s = Math.ceil(t0 / 10) * 10; s <= now; s += 10) {
+    g.fillText(`-${Math.round(now - s)}s`, X(s) - 10, H - 4);
+  }
+  if (cfg.zero && lo < 0 && hi > 0) { g.strokeStyle = '#555'; g.beginPath(); g.moveTo(L, Y(0)); g.lineTo(W - R, Y(0)); g.stroke(); }
+  MARKS.filter(m => m[0] >= t0).forEach(([t, c]) => {
+    g.strokeStyle = c; g.globalAlpha = .5; g.beginPath(); g.moveTo(X(t), T); g.lineTo(X(t), H - B); g.stroke(); g.globalAlpha = 1;
+  });
+  cfg.lines.forEach(([, , c], i) => {
+    const a = vis[i]; if (!a.length) return;
+    g.strokeStyle = c; g.lineWidth = 1.3; g.beginPath();
+    a.forEach((p, j) => { const x = X(p[0]), y = Y(p[1]); j ? g.lineTo(x, y) : g.moveTo(x, y); });
+    g.stroke();
+  });
+}
+
+async function api(path, body) {
+  const r = await fetch(path, body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {});
+  return r.json();
+}
+async function cmd(line) {
+  const r = await api('/api/cmd', {line, wait:0.6});
+  document.getElementById('reply').textContent = (r.ok ? '' : '✗ ') + r.msg + (r.replies.length ? '\n' + r.replies.map(x => 'STM32: ' + x).join('\n') : '');
+  return r;
+}
+
+async function poll() {
+  try {
+    const r = await api('/api/poll?since=' + since);
+    for (const [id, kind, t, d] of r.samples) {
+      if (kind === 'depth_raw' && d.ok === 1) push('z', t, d.z / 1000);
+      else if (kind === 'depth_pid') {
+        push('f', t, d.f / 1000); push('sp', t, d.sp / 1000);
+        push('P', t, d.P); push('I', t, d.I); push('D', t, d.D); push('u', t, d.u);
+        if (d.fl & 1) MARKS.push([t, C.red]);
+      } else if (kind === 'imu_raw' && d.ok === 1) {
+        push('h', t, d.h / 100); push('r', t, d.r / 100); push('p', t, d.p / 100);
+        push('gz', t, d.gz / 16); push('B', t, Math.hypot(d.mx, d.my, d.mz) / 16);
+      } else if (kind === 'motors') d.pwm.forEach((v, i) => push('m' + (i + 1), t, v));
+      else if (kind === 'telemetry' && !S.z_from_rd) push('zt', t, d.depth_mm / 1000);
+    }
+    since = r.last;
+  } catch (e) { /* bridge restarting */ }
+  Object.keys(charts).forEach(draw);
+}
+
+function calibText(c) {
+  if (c === undefined) return 'IMU calib ?';
+  const v = [c >> 6 & 3, c >> 4 & 3, c >> 2 & 3, c & 3];
+  return 'IMU calib ' + ['sys','gyr','acc','mag'].map((n, i) => `${n}${v[i]}`).join(' ');
+}
+async function state() {
+  try {
+    const s = await api('/api/state');
+    const L = document.getElementById('link'), a = s.link_age_s;
+    L.textContent = a === null ? 'NO DATA' : a < 0.5 ? 'link ok' : `link STALE ${a.toFixed(1)}s`;
+    L.className = 'pill ' + (a !== null && a < 0.5 ? 'ok' : 'bad');
+    const c = s.command, M = document.getElementById('mode');
+    M.textContent = c.emergency_stop ? 'ESTOP' : c.armed ? `ARMED${c.depth_hold ? ' · hold ' + (c.depth_mm / 1000).toFixed(2) + ' m' : ''}` : 'disarmed';
+    M.className = 'pill ' + (c.emergency_stop ? 'bad' : c.armed ? 'warn' : '');
+    const ri = s.latest.imu_raw || {}, rp = s.latest.depth_pid || {}, rd = s.latest.depth_raw || {};
+    const ce = document.getElementById('calib'); ce.textContent = calibText(ri.c);
+    ce.className = 'pill ' + (ri.c === undefined ? '' : (ri.c & 3) >= 2 && (ri.c >> 6) >= 2 ? 'ok' : 'warn');
+    const sp = s.spikes; document.getElementById('spk').textContent =
+      `spikes depth ${sp.depth} · heading ${sp.heading} · read fails ${sp.depth_read_fail}`;
+    document.getElementById('spk').className = 'pill ' + (sp.depth + sp.heading + sp.depth_read_fail ? 'warn' : '');
+    document.getElementById('sess').textContent = (s.session || '').split('/').pop() + ` · ${s.session_rows} rows`;
+    const z = rd.z ?? (s.telemetry || {}).depth_mm;
+    document.getElementById('vDepth').textContent = z !== undefined ? (z / 1000).toFixed(3) + ' m' : '–';
+    document.getElementById('vErr').textContent = rp.sp !== undefined ? ((rp.sp - rp.f) / 1000).toFixed(3) + ' m' : '–';
+    document.getElementById('vHdg').textContent = ri.h !== undefined ? (ri.h / 100).toFixed(1) + '°' : '–';
+    document.getElementById('vU').textContent = rp.u !== undefined ? rp.u : '–';
+    document.getElementById('vMore').textContent = rd.n !== undefined ?
+      `MS5837 n=${rd.n} ${(rd.tc / 100).toFixed(1)}°C · I2C err ${rd.e} · bus recover ${rd.rc} · UART err ${rd.ue} · stream drops ${rd.dr}` :
+      'no raw stream yet (flash new firmware, or: raw on)';
+    teleState(s);
+    const lr = s.last_run || {};
+    if (lr.name) document.getElementById('lastRun').textContent =
+      `${lr.name}: ${lr.result}  (${new Date(lr.at * 1000).toTimeString().slice(0, 8)})\n${lr.summary}`;
+    const pl = s.plan || {};
+    document.getElementById('planStat').textContent = pl.running ?
+      `RUNNING ${pl.name} step ${pl.step}/${pl.steps}: ${pl.line}` : '';
+    const gn = s.gains || {};
+    if (gn.pid && !window._pidFilled) { [kp.value, ki.value, kd.value] = gn.pid; window._pidFilled = true; }
+    if (gn.yawpid && !window._ypidFilled) { [ykp.value, yki.value, ykd.value] = gn.yawpid; window._ypidFilled = true; }
+    const log = document.getElementById('log');
+    for (const e of s.events) {
+      if (e.id <= lastEvent) continue; lastEvent = e.id;
+      if (e.kind === 'tx' ) continue;
+      const d = document.createElement('div'); d.className = e.kind;
+      d.textContent = new Date(e.t * 1000).toTimeString().slice(0, 8) + ' ' + e.kind.padEnd(6) + ' ' + e.text;
+      log.appendChild(d);
+      if (e.kind === 'mark') MARKS.push([e.t, C.yellow]);
+      if (e.kind === 'spike') MARKS.push([e.t, C.red]);
+    }
+    while (log.childNodes.length > 300) log.removeChild(log.firstChild);
+    log.scrollTop = log.scrollHeight;
+  } catch (e) {
+    document.getElementById('link').textContent = 'bridge not reachable';
+    document.getElementById('link').className = 'pill bad';
+  }
+}
+
+document.getElementById('estop').onclick = () => cmd('estop');
+document.getElementById('bPlan').onclick = async () => {
+  const name = document.getElementById('planSel').value;
+  if (!confirm(`Start plan "${name}"? Thrusters WILL run. Robot in the water / props clear?`)) return;
+  const r = await fetch('/api/plan/start-named', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({name})});
+  const j = await r.json(); document.getElementById('reply').textContent = j.msg;
+};
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !e.repeat) cmd('estop'); });
+
+// ---- keyboard control: report held keys every 100 ms; silence = stop
+const HOLD = {KeyW:[0,1], KeyS:[0,-1], KeyD:[1,1], KeyA:[1,-1], KeyE:[2,1], KeyQ:[2,-1], KeyF:[3,1], KeyR:[3,-1]};
+const TAP = {KeyT:-0.05, KeyG:0.05};
+const held = new Set(), SID = Math.random().toString(36).slice(2);
+let teleOn = false, teleSeq = 0, teleBusy = 0;
+function teleAxes() {
+  const a = [0, 0, 0, 0]; held.forEach(k => { a[HOLD[k][0]] += HOLD[k][1]; }); return a;
+}
+async function teleSend(force) {
+  if (!teleOn || (teleBusy > 1 && !force)) return;
+  teleBusy++;
+  try {
+    const r = await api('/api/teleop', {sid:SID, seq:++teleSeq, keys:teleAxes()});
+    if (!r.ok) { teleOff(); document.getElementById('reply').textContent = '✗ ' + r.msg; }
+  } catch (e) { document.getElementById('teleStat').textContent = 'NO CONNECTION'; }
+  finally { teleBusy--; }
+}
+function teleOff() { teleOn = false; held.clear(); }
+function teleRelease() { if (held.size) { held.clear(); teleSend(true); } }
+// A focused <select> (speed menu) must not swallow the driving keys.
+const typing = () => ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName);
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' && !(typing() && !teleOn)) { e.preventDefault(); held.clear(); if (!e.repeat) cmd('estop'); return; }
+  if (teleOn && typing() && HOLD[e.code]) document.getElementById('teleStat').textContent = 'click outside the text box first';
+  if (!teleOn || typing() || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (HOLD[e.code]) { e.preventDefault(); if (!e.repeat) { held.add(e.code); teleSend(true); } }
+  else if (TAP[e.code] !== undefined) { e.preventDefault(); if (!e.repeat) cmd('depthstep ' + TAP[e.code]); }
+});
+document.addEventListener('keyup', e => {
+  if (e.code === 'Space' && teleOn) e.preventDefault();
+  if (held.delete(e.code)) teleSend(true);
+});
+window.addEventListener('blur', teleRelease);
+document.addEventListener('visibilitychange', () => { if (document.hidden) teleRelease(); });
+setInterval(() => teleSend(false), 100);
+document.getElementById('bTele').onclick = async e => {
+  e.target.blur();
+  if (teleOn) { teleOff(); await cmd('teleop off'); return; }
+  if (document.activeElement) document.activeElement.blur();
+  await cmd('teleop off');          // also takes over from a refreshed or closed page
+  const r = await cmd(`teleop on ${telePct.value} ${teleStr.value}`); teleSeq = 0; teleOn = r.ok;
+};
+telePct.onchange = teleStr.onchange = async e => {
+  e.target.blur(); teleRelease();
+  if (!teleOn) return;
+  const r = await cmd(`teleop on ${telePct.value} ${teleStr.value}`);
+  if (!r.ok && r.msg.includes('30%')) { telePct.value = 20; teleStr.value = 30; }
+};
+function teleState(s) {
+  const t = s.teleop || {}, c = s.command, P = document.getElementById('teleStat');
+  if (!t.on && teleOn && !teleBusy) teleOff();
+  document.getElementById('bTele').textContent = teleOn ? 'turn off' : 'turn on';
+  P.textContent = !t.on ? 'off' : !teleOn ? 'another page is driving' :
+    c.emergency_stop ? 'on · ESTOP: press clear, then arm' : !c.armed ? 'on · press arm' : `DRIVING · forward ${t.percent}% · strafe ${t.strafe}%`;
+  P.className = 'pill ' + (t.on && c.armed ? 'warn' : '');
+  const a = t.axes || [0, 0, 0], n = [['forward','back'],['strafe right','strafe left'],['turn right','turn left']];
+  document.getElementById('teleKeys').textContent =
+    a.map((v, i) => v > 0 ? n[i][0] : v < 0 ? n[i][1] : '').filter(Boolean).join(' + ') || '–';
+}
+document.querySelectorAll('button[data-c]').forEach(b => b.onclick = () => cmd(b.dataset.c));
+document.getElementById('bDepth').onclick = () => cmd('depth ' + document.getElementById('iDepth').value);
+document.getElementById('bPid').onclick = () => cmd(`pid ${kp.value} ${ki.value} ${kd.value}`);
+document.getElementById('bYpid').onclick = () => cmd(`yawpid ${ykp.value} ${yki.value} ${ykd.value}`);
+document.getElementById('bMark').onclick = () => { cmd('mark ' + iMark.value); iMark.value = ''; };
+document.getElementById('bCmd').onclick = () => cmd(iCmd.value);
+iCmd.addEventListener('keydown', e => { if (e.key === 'Enter') cmd(iCmd.value); });
+iMark.addEventListener('keydown', e => { if (e.key === 'Enter') { cmd('mark ' + iMark.value); iMark.value = ''; } });
+setInterval(poll, 250); setInterval(state, 500); poll(); state();
+</script>
+</body>
+</html>

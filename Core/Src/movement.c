@@ -301,6 +301,20 @@ void Movement_LimitPwmDelta(MotorOutputs_t *outputs,
       Movement_LimitOnePwm(outputs->horizontal_rr, maximumDeltaUs);
 }
 
+#if APP_TELEOP_ENABLED
+void Movement_LimitVerticalPwm(MotorOutputs_t *outputs, uint16_t maximumDeltaUs)
+{
+  if (outputs == NULL)
+  {
+    return;
+  }
+  outputs->vertical_fl = Movement_LimitOnePwm(outputs->vertical_fl, maximumDeltaUs);
+  outputs->vertical_fr = Movement_LimitOnePwm(outputs->vertical_fr, maximumDeltaUs);
+  outputs->vertical_rl = Movement_LimitOnePwm(outputs->vertical_rl, maximumDeltaUs);
+  outputs->vertical_rr = Movement_LimitOnePwm(outputs->vertical_rr, maximumDeltaUs);
+}
+#endif
+
 void Movement_Apply(const MotorOutputs_t *outputs)
 {
   if (outputs == NULL)
@@ -327,6 +341,17 @@ void Movement_Apply(const MotorOutputs_t *outputs)
         ((((int32_t)outputs->horizontal_rr -
            (int32_t)MOVEMENT_PWM_NEUTRAL) *
           (int32_t)APP_MOTOR_GAIN_M8_PERCENT) / 100);
+#if APP_TELEOP_ENABLED
+    /* The gain must not take M8 past the limit the other motors obey. */
+    if (m8Pwm < (int32_t)(MOVEMENT_PWM_NEUTRAL - APP_MOTOR_OUTPUT_LIMIT_US))
+    {
+      m8Pwm = (int32_t)(MOVEMENT_PWM_NEUTRAL - APP_MOTOR_OUTPUT_LIMIT_US);
+    }
+    else if (m8Pwm > (int32_t)(MOVEMENT_PWM_NEUTRAL + APP_MOTOR_OUTPUT_LIMIT_US))
+    {
+      m8Pwm = (int32_t)(MOVEMENT_PWM_NEUTRAL + APP_MOTOR_OUTPUT_LIMIT_US);
+    }
+#endif
     if (m8Pwm < 1100)
     {
       m8Pwm = 1100;

@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""rov - command line for the ROV bench bridge (runs on the Jetson).
+
+  rov start [session-name]   start the bridge in the background (UART owner)
+  rov stop                   stop it (sends EMERGENCY STOP first)
+  rov st                     one-screen status (link, depth, IMU calib, spikes)
+  rov watch                  live status line, Ctrl-C to quit
+  rov ev [n]                 last n events (commands, STM32 replies, spikes)
+  rov flash [--u6|--raw] [--no-build]  build + flash over ST-Link (forces ESTOP)
+                             --u6  = USART6 A11/A12 wiring (current robot)
+                             --raw = Jetson raw-logging build (230400 baud)
+  rov plan <file|name>       run a test plan INSIDE the bridge (keeps running
+                             underwater when Wi-Fi/SSH drop). names: ls plans/
+  rov plan abort | status    stop it (ESTOP) / show progress
+  rov last                   result + analysis summary of the last plan run
+  rov analyze [dir]          spike/noise/PID report for a session (default latest)
+  rov <console command>      anything else goes to the ROV, e.g.
+                             rov clear | rov arm | rov depth 0.5 | rov pid 2 0.05 1.5
+                             rov mark "step 0.3->0.6" | rov new kp2_test | rov estop
+"""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+API = os.environ.get("ROV_API", "http://127.0.0.1:8770")
+LOGDIR = Path(os.environ.get("ROV_LOGDIR", Path.home() / "rov_logs"))
+PIDFILE = LOGDIR / "bridge.pid"
+CALIB = ("sys", "gyr", "acc", "mag")
+
+
+def api(path, body=None, timeout=5.0):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(API + path, data=data,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def bridge_up():
+    try:
+        api("/api/state", timeout=1.0)
+        return True
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def need_bridge():
+    if not bridge_up():
+        print("bridge is not running - start it with: rov start")
+        sys.exit(1)
+
+
+def calib_text(c):
+    if c is None:
+        return "?"
+    return " ".join(f"{n}{(c >> s) & 3}" for n, s in zip(CALIB, (6, 4, 2, 0)))
+
+
+def status_line(s):
+    t = s.get("telemetry") or {}
+    lat = s.get("latest", {})
+    rd, ri, rp = lat.get("depth_raw", {}), lat.get("imu_raw", {}), lat.get("depth_pid", {})
+    cmd = s["command"]
+    mode = "ESTOP" if cmd["emergency_stop"] else ("ARMED" if cmd["armed"] else "disarmed")
+    hold = f" hold->{cmd['depth_mm'] / 1000:.2f}m" if cmd["depth_hold"] else ""
+    link = s.get("link_age_s")
+    link_s = "NO DATA" if link is None else ("ok" if link < 0.5 else f"STALE {link:.1f}s")
+    z = rd.get("z", t.get("depth_mm"))
+    parts = [f"link {link_s}", f"{mode}{hold}",
+             f"depth {z / 1000:+.3f}m" if isinstance(z, int) else "depth ?",
+             f"hdg {ri['h'] / 100:+.1f}" if "h" in ri else "",
+             f"r {ri['r'] / 100:+.1f} p {ri['p'] / 100:+.1f}" if "r" in ri else "",
+             f"imu[{calib_text(ri.get('c'))}]",
+             f"u {rp['u']:+d} (P{rp['P']:+d} I{rp['I']:+d} D{rp['D']:+d})" if "u" in rp else "",
+             f"spikes d{s['spikes']['depth']} h{s['spikes']['heading']} "
+             f"rf{s['spikes']['depth_read_fail']}"]
+    return " | ".join(p for p in parts if p)
+
+
+def cmd_status():
+    need_bridge()
+    s = api("/api/state")
+    print(status_line(s))
+    t = s.get("telemetry") or {}
+    print("flags :", t.get("status_names", "?"))
+    lat = s.get("latest", {})
+    rd = lat.get("depth_raw", {})
+    if rd:
+        print(f"depth : n={rd.get('n')} D1={rd.get('d1')} {rd.get('p')}Pa {rd.get('tc', 0) / 100:.2f}C "
+              f"i2c_err={rd.get('e')} bus_recover={rd.get('rc')} uart_err={rd.get('ue')} drops={rd.get('dr')}")
+    else:
+        names = t.get("status_names", "")
+        if "DEPTH_DETECTED" not in names:
+            print("depth : MS5837 NOT DETECTED on I2C3 (PA8 SCL / PB4 SDA) - check sensor cable/power")
+        else:
+            print("depth : no RD lines yet (original 9600 firmware? -> rov flash --raw, or: rov raw on)")
+    if "IMU_DETECTED" not in (t.get("status_names") or ""):
+        print("imu   : BNO055 NOT DETECTED on I2C1 (PB6 SCL / PB7 SDA, addr 0x28/0x29) - check cable/power")
+    print("session:", s["session"], f"({s['session_rows']} rows)")
+    print("counts :", s["counts"])
+
+
+def cmd_events(n):
+    need_bridge()
+    for e in api("/api/state")["events"][-n:]:
+        print(time.strftime("%H:%M:%S", time.localtime(e["t"])), f"{e['kind']:6}", e["text"])
+
+
+def cmd_watch():
+    need_bridge()
+    try:
+        while True:
+            print("\r\033[K" + status_line(api("/api/state")), end="", flush=True)
+            time.sleep(0.3)
+    except KeyboardInterrupt:
+        print()
+
+
+def cmd_start(name):
+    if bridge_up():
+        print("bridge already running")
+        return
+    LOGDIR.mkdir(parents=True, exist_ok=True)
+    out = open(LOGDIR / "bridge.out", "a")
+    args = [sys.executable, str(HERE / "rov_bridge.py")] + (["--name", name] if name else [])
+    extra = os.environ.get("ROV_BRIDGE_ARGS", "").split()
+    p = subprocess.Popen(args + extra, stdout=out, stderr=subprocess.STDOUT,
+                         start_new_session=True)
+    PIDFILE.write_text(str(p.pid))
+    for _ in range(40):
+        time.sleep(0.25)
+        if bridge_up():
+            print(f"bridge running (pid {p.pid}), starts in EMERGENCY STOP")
+            time.sleep(1.0)
+            print(status_line(api("/api/state")))
+            return
+        if p.poll() is not None:
+            break
+    print("bridge failed to start, see", LOGDIR / "bridge.out")
+    print((LOGDIR / "bridge.out").read_text()[-1500:])
+    sys.exit(1)
+
+
+def cmd_stop():
+    if not PIDFILE.exists():
+        print("no pidfile; bridge not started by 'rov start'")
+        return
+    pid = int(PIDFILE.read_text())
+    try:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(20):
+            time.sleep(0.2)
+            os.kill(pid, 0)
+    except ProcessLookupError:
+        pass
+    PIDFILE.unlink(missing_ok=True)
+    print("bridge stopped (EMERGENCY STOP was sent)")
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return
+    c = argv[0]
+    if c == "start":
+        cmd_start(" ".join(argv[1:]))
+    elif c == "stop":
+        cmd_stop()
+    elif c in ("st", "state"):
+        cmd_status()
+    elif c == "watch":
+        cmd_watch()
+    elif c in ("ev", "events"):
+        cmd_events(int(argv[1]) if len(argv) > 1 else 25)
+    elif c == "flash":
+        sys.exit(subprocess.call([str(HERE / "flash.sh")] + argv[1:]))
+    elif c == "plan":
+        need_bridge()
+        sub = argv[1] if len(argv) > 1 else "status"
+        if sub == "abort":
+            print(api("/api/plan/abort", {})["msg"])
+        elif sub == "status":
+            p = api("/api/state")["plan"]
+            if p["running"]:
+                print(f"RUNNING {p['name']} step {p['step']}/{p['steps']}: {p['line']} "
+                      f"({time.time() - p['started']:.0f} s)")
+            else:
+                print(f"no plan running; last: {p['name'] or '-'} {p['result']}")
+        else:
+            f = Path(sub)
+            if not f.exists():
+                f = HERE / "plans" / (sub if sub.endswith(".plan") else sub + ".plan")
+            if not f.exists():
+                print("plan not found. available:", ", ".join(x.stem for x in (HERE / "plans").glob("*.plan")))
+                sys.exit(1)
+            text = f.read_text()
+            print(text)
+            r = api("/api/plan", {"name": f.stem, "text": text})
+            print(r["msg"], "- follow with: rov plan status / rov ev / dashboard")
+    elif c == "last":
+        need_bridge()
+        r = api("/api/state")["last_run"]
+        if not r["name"]:
+            print("no plan has finished since the bridge started")
+        else:
+            print(f"{r['name']}: {r['result']}  ({time.strftime('%H:%M:%S', time.localtime(r['at']))})")
+            print(f"folder: {r['session']}  (plots in analysis/)")
+            print(r["summary"])
+    elif c == "analyze":
+        target = argv[1] if len(argv) > 1 else str(LOGDIR / "latest")
+        sys.exit(subprocess.call([sys.executable, str(HERE / "analyze.py"), target] + argv[2:]))
+    else:
+        need_bridge()
+        r = api("/api/cmd", {"line": " ".join(argv), "wait": 0.6})
+        print(r["msg"])
+        for line in r.get("replies", []):
+            print("STM32:", line)
+        if not r["ok"]:
+            sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

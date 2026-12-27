@@ -115,7 +115,11 @@ typedef enum
 #define SENSOR_I2C_RECOVER_PERIOD_MS  3000U
 #define CONTROL_SAFETY_PERIOD_MS       20U
 /* BT can glitch for >0.5 s; keep link "ok" a bit longer before failsafe. */
+#if APP_TELEOP_ENABLED
+#define COMMAND_LINK_TIMEOUT_MS        500U
+#else
 #define COMMAND_LINK_TIMEOUT_MS       2000U
+#endif
 #define SINGLE_MOTOR_TEST_DURATION_MS  2500U
 #define DEPTH_PID_GAIN_MAX             50.0f
 
@@ -136,6 +140,8 @@ typedef enum
 
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN Variables */
+/* LED link test: 0 = blink (default), 1 = on, 2 = off. Set by the LED command. */
+static volatile uint8_t g_led_mode = 0U;
 static QueueHandle_t commUartRxQueueHandle;
 static QueueHandle_t motorTestQueueHandle;
 static QueueHandle_t pidTuneQueueHandle;
@@ -484,8 +490,20 @@ void StartLedTask(void *argument)
   /* PC13 is the active-low LED on the Blackpill. */
   for(;;)
   {
-    HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
-    osDelay(500U);
+    static uint32_t ledTick = 0U;
+    if (g_led_mode == 1U)
+    {
+      HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET); /* active low: on */
+    }
+    else if (g_led_mode == 2U)
+    {
+      HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);   /* off */
+    }
+    else if ((ledTick++ % 5U) == 0U)
+    {
+      HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);                 /* blink, 500 ms */
+    }
+    osDelay(100U);
   }
   /* USER CODE END StartLedTask */
 }
@@ -580,10 +598,12 @@ void StartUartTask(void *argument)
 
   CommParser_Init(&binaryParser);
 
+#if !APP_RTT_RX_ONLY
   if (HAL_UART_Receive_IT(&COMM_UART_HANDLE, &commUartRxByte, 1U) != HAL_OK)
   {
     Error_Handler();
   }
+#endif
 
   CommTest_UART_SendText(readyMessage, sizeof(readyMessage) - 1U);
 
@@ -678,6 +698,26 @@ void StartUartTask(void *argument)
       if (strcmp(command, "PING") == 0)
       {
         CommTest_UART_SendText(pongMessage, sizeof(pongMessage) - 1U);
+      }
+      else if ((strncmp(command, "LED", 3) == 0) &&
+               ((command[3] == '\0') || (command[3] == ' ')))
+      {
+        /* LED ON | OFF | BLINK | TOGGLE: link test, the PC13 LED changes and the
+           board answers "LED <mode>". Plain "LED" only reports the mode. */
+        const char *ledArg = (command[3] == ' ') ? &command[4] : "";
+        char ledReply[24];
+        int ledLen;
+
+        if (strcmp(ledArg, "ON") == 0) { g_led_mode = 1U; }
+        else if (strcmp(ledArg, "OFF") == 0) { g_led_mode = 2U; }
+        else if (strcmp(ledArg, "BLINK") == 0) { g_led_mode = 0U; }
+        else if (strcmp(ledArg, "TOGGLE") == 0) { g_led_mode = (g_led_mode == 1U) ? 2U : 1U; }
+        ledLen = snprintf(ledReply, sizeof(ledReply), "LED %s\r\n",
+                          (g_led_mode == 1U) ? "ON" : ((g_led_mode == 2U) ? "OFF" : "BLINK"));
+        if (ledLen > 0)
+        {
+          CommTest_UART_SendText((const uint8_t *)ledReply, (uint16_t)ledLen);
+        }
       }
 #if APP_RAW_STREAM_ENABLED
       else if ((strcmp(command, "RAW") == 0) ||
@@ -2510,6 +2550,13 @@ static void StartControlSafetyTask(void *argument)
   bool statsWasArmed = false;
   bool emergencyStopLatched = false;
   int32_t latchedDepthSetpointMm = 0;
+#if APP_TELEOP_ENABLED
+  bool teleopLockout = true;          /* cleared only by a disarmed frame */
+  uint32_t teleopMissCount = 0U;
+  uint32_t teleopYawReleasedMs = 0U;
+  int16_t teleopRequest[3] = {0, 0, 0};   /* surge, sway, yaw from the Jetson */
+  int16_t teleopAxis[3] = {0, 0, 0};      /* after clamp + slew */
+#endif
 #if APP_SINGLE_MOTOR_TEST_ENABLED
   bool motorTestActive = false;
 #endif
@@ -2542,6 +2589,13 @@ static void StartControlSafetyTask(void *argument)
 #endif
 
 #if APP_MOTOR_OUTPUTS_ENABLED || APP_MOTOR_NEUTRAL_TEST
+#if APP_TELEOP_ENABLED
+  /* If the debugger ever halts the CPU, stop the PWM timers too: the ESCs then
+   * see no pulses (signal loss) instead of the last thrust command. */
+  __HAL_DBGMCU_FREEZE_TIM2();
+  __HAL_DBGMCU_FREEZE_TIM3();
+  __HAL_DBGMCU_FREEZE_TIM4();
+#endif
   /* ESCs see neutral only during their startup/arming interval. */
   if (!Movement_StartPwmNeutral())
   {
@@ -2656,6 +2710,38 @@ static void StartControlSafetyTask(void *argument)
         CommInterface_GetCommand(&activeCommand, pdMS_TO_TICKS(10U)))
     {
       commandSafe = linkOk && (!failsafeActive);
+#if APP_TELEOP_ENABLED
+      teleopMissCount = 0U;
+      if (!commandSafe)
+      {
+        teleopLockout = true;
+      }
+      else if ((activeCommand.control_flags & COMM_COMMAND_ARM_REQUEST) == 0U)
+      {
+        teleopLockout = false;
+      }
+      if (teleopLockout ||
+          ((activeCommand.control_flags & COMM_COMMAND_ARM_REQUEST) == 0U))
+      {
+        verticalForceMode = 0;
+        depthMissionLatched = false;
+        motionMode = (uint8_t)MOTION_MODE_OFF;
+        motionMissionLatched = 0U;
+        videoDepthRequest = 0U;
+        VideoMission_Clear();
+        teleopAxis[0] = teleopAxis[1] = teleopAxis[2] = 0;
+        teleopYawReleasedMs = nowMs;
+      }
+      if (teleopLockout)
+      {
+        /* Keep only the ESTOP bit: nothing below may see an arm request. */
+        uint16_t keep = (uint16_t)(activeCommand.control_flags &
+                                   COMM_COMMAND_EMERGENCY_STOP);
+        (void)memset(&activeCommand, 0, sizeof(activeCommand));
+        activeCommand.control_flags = keep;
+        commandSafe = false;
+      }
+#endif
 
       /* Capture an explicit Emergency Stop while the link is still alive. */
       if (linkOk &&
@@ -2759,6 +2845,11 @@ static void StartControlSafetyTask(void *argument)
       }
 #endif
 
+#if APP_TELEOP_ENABLED
+      teleopRequest[0] = commandSafe ? activeCommand.surge_permille : 0;
+      teleopRequest[1] = commandSafe ? activeCommand.sway_permille : 0;
+      teleopRequest[2] = commandSafe ? activeCommand.yaw_permille : 0;
+#endif
 #if !APP_MANUAL_HORIZONTAL_ENABLED
       /* Laptop horizontal axes ignored; motion modes inject surge/yaw below. */
       activeCommand.surge_permille = 0;
@@ -3625,6 +3716,144 @@ static void StartControlSafetyTask(void *argument)
         PublishYawDebug(0.0f, 0.0f, 0.0f, 0, 0U);
       }
 #endif
+#if APP_TELEOP_ENABLED
+      else if ((motionMode == (uint8_t)MOTION_MODE_OFF) &&
+               (verticalForceMode == 0) && commandSafe &&
+               ((activeCommand.control_flags & COMM_COMMAND_ARM_REQUEST) != 0U))
+      {
+        int32_t axisSum = 0;
+        bool holdHeading;
+        bool headingActive = false;
+
+        for (uint32_t i = 0U; i < 3U; ++i)
+        {
+          int32_t want = teleopRequest[i];
+          int32_t now = teleopAxis[i];
+          const int32_t limit = (i < 2U) ? APP_TELEOP_MOVE_LIMIT_PERMILLE
+                                          : APP_TELEOP_AXIS_LIMIT_PERMILLE;
+
+          if (want > limit)
+          {
+            want = limit;
+          }
+          else if (want < -limit)
+          {
+            want = -limit;
+          }
+
+          if (want == 0)
+          {
+            now = 0;   /* key released: stop pushing at once */
+          }
+          else if (want > (now + APP_TELEOP_SLEW_PER_TICK))
+          {
+            now += APP_TELEOP_SLEW_PER_TICK;
+          }
+          else if (want < (now - APP_TELEOP_SLEW_PER_TICK))
+          {
+            now -= APP_TELEOP_SLEW_PER_TICK;
+          }
+          else
+          {
+            now = want;
+          }
+          teleopAxis[i] = (int16_t)now;
+        }
+
+        if (teleopRequest[2] != 0)
+        {
+          teleopYawReleasedMs = nowMs;
+        }
+        /* Lock heading only while driving or holding depth, never when the
+         * robot is just armed on the bench. */
+        holdHeading =
+            ((nowMs - teleopYawReleasedMs) >= APP_TELEOP_YAW_SETTLE_MS) &&
+            ((teleopRequest[0] != 0) || (teleopRequest[1] != 0) ||
+             ((activeCommand.control_flags &
+               COMM_COMMAND_DEPTH_HOLD_ENABLE) != 0U));
+        motionYawPermille = 0;
+
+        if (holdHeading &&
+            CommInterface_GetTelemetry(&telemetry, pdMS_TO_TICKS(10U)) &&
+            ((telemetry.status_flags & COMM_STATUS_YAW_VALID) != 0U))
+        {
+          float yawDeg = (float)telemetry.yaw_cdeg / 100.0f;
+          bool holdComplete = false;
+
+          if (!YawController_IsActive(&yawController))
+          {
+            (void)YawController_SetDirection(&yawController, liveYawDirection);
+            (void)YawController_StartHold(&yawController, yawDeg);
+            lastYawUpdateMs = 0U;
+          }
+          yawUpdatePeriodS = (lastYawUpdateMs == 0U) ? 0.02f :
+              ((float)(nowMs - lastYawUpdateMs) / 1000.0f);
+          if (yawUpdatePeriodS < 0.001f)
+          {
+            yawUpdatePeriodS = 0.02f;
+          }
+          else if (yawUpdatePeriodS > 0.2f)
+          {
+            yawUpdatePeriodS = 0.2f;
+          }
+          if (YawController_Update(&yawController, yawDeg, yawUpdatePeriodS,
+                                   &motionYawPermille, &holdComplete))
+          {
+            lastYawUpdateMs = nowMs;
+            headingActive = true;
+            motionYawPermille = (int16_t)(motionYawPermille +
+                (((int32_t)teleopAxis[0] * APP_TELEOP_YAW_TRIM_PERCENT) / 100));
+            if (motionYawPermille > (int16_t)APP_TELEOP_AXIS_LIMIT_PERMILLE)
+            {
+              motionYawPermille = (int16_t)APP_TELEOP_AXIS_LIMIT_PERMILLE;
+            }
+            else if (motionYawPermille <
+                     (int16_t)(-APP_TELEOP_AXIS_LIMIT_PERMILLE))
+            {
+              motionYawPermille = (int16_t)(-APP_TELEOP_AXIS_LIMIT_PERMILLE);
+            }
+          }
+          else
+          {
+            motionYawPermille = 0;
+          }
+          (void)holdComplete;
+          PublishYawDebug(YawController_GetTargetDeg(&yawController), yawDeg,
+                          YawController_Wrap180(
+                              YawController_GetTargetDeg(&yawController) -
+                              yawDeg),
+                          motionYawPermille, 1U);
+        }
+
+        if (!headingActive)
+        {
+          YawController_Cancel(&yawController);
+          lastYawUpdateMs = 0U;
+          PublishYawDebug(0.0f, 0.0f, 0.0f, 0, 0U);
+        }
+
+        activeCommand.surge_permille = teleopAxis[0];
+        activeCommand.sway_permille = teleopAxis[1];
+        activeCommand.yaw_permille =
+            headingActive ? motionYawPermille : teleopAxis[2];
+
+        axisSum = abs((int)activeCommand.surge_permille) +
+                  abs((int)activeCommand.sway_permille) +
+                  abs((int)activeCommand.yaw_permille);
+        if (axisSum > APP_TELEOP_SUM_LIMIT_PERMILLE)
+        {
+          activeCommand.surge_permille = (int16_t)(
+              ((int32_t)activeCommand.surge_permille *
+               APP_TELEOP_SUM_LIMIT_PERMILLE) / axisSum);
+          activeCommand.sway_permille = (int16_t)(
+              ((int32_t)activeCommand.sway_permille *
+               APP_TELEOP_SUM_LIMIT_PERMILLE) / axisSum);
+          activeCommand.yaw_permille = (int16_t)(
+              ((int32_t)activeCommand.yaw_permille *
+               APP_TELEOP_SUM_LIMIT_PERMILLE) / axisSum);
+        }
+      }
+#endif
       else if (motionMode == (uint8_t)MOTION_MODE_OFF)
       {
         YawController_Cancel(&yawController);
@@ -3744,7 +3973,11 @@ static void StartControlSafetyTask(void *argument)
              depthMissionLatched)
     {
       /* Mutex miss this tick: keep last PWM, do not drop the mission. */
+#if APP_TELEOP_ENABLED
+      commandSafe = (++teleopMissCount < 10U);   /* at most 0.2 s blind */
+#else
       commandSafe = true;
+#endif
     }
 
     if (!commandSafe && (verticalForceMode == 0))
@@ -3833,6 +4066,17 @@ static void StartControlSafetyTask(void *argument)
                                         motorTestRequest.motor_index,
                                         motorTestRequest.direction);
     }
+#endif
+#if APP_TELEOP_ENABLED
+    /* Last gate: no safe link or not armed = neutral, whatever is above
+     * (rise/dive and mN+ pulses included). */
+    if ((!commandSafe) ||
+        ((activeCommand.control_flags & COMM_COMMAND_ARM_REQUEST) == 0U))
+    {
+      motorTestActive = false;
+      Movement_SetNeutral(&motorOutputs);
+    }
+    Movement_LimitVerticalPwm(&motorOutputs, APP_TELEOP_VERTICAL_LIMIT_US);
 #endif
     PublishMotorSnapshot(&motorOutputs);
     Movement_Apply(&motorOutputs);
@@ -4375,7 +4619,7 @@ void CommTest_UART_RxCpltCallback(void)
 void CommTest_UART_ErrorCallback(void)
 {
   ++g_comm_uart_error_count;
-#if APP_COMM_UART_ERROR_RECOVERY
+#if APP_COMM_UART_ERROR_RECOVERY && !APP_RTT_RX_ONLY
   /* After an overrun the HAL has ended interrupt reception: re-arm it. For
    * parity/noise/framing errors RX is still running and RxState is busy. */
   if (COMM_UART_HANDLE.RxState == HAL_UART_STATE_READY)

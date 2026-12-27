@@ -1,0 +1,12 @@
+# POOL: dive to 0.5 m and hold 60 s. Tells you: steady error, oscillation,
+# noise with thrusters running, spikes under load. ~90 s, ends at the surface.
+new depth_hold
+raw on
+clear
+arm
+depth 0.5
+wait 60
+mark surfacing
+depth 0
+wait 10
+disarm

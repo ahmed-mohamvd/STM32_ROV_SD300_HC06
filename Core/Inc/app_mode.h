@@ -26,7 +26,32 @@
 #endif
 #define APP_MOTOR_OUTPUTS_ENABLED      1U
 /* Live depth-hold thrust clamp around neutral 1500 us. Hard ceiling is 300 us. */
+/* TELEOP=1 (Makefile.linux): tethered keyboard teleop build. Fails closed:
+ * any link loss > 0.5 s, ESTOP or reboot -> neutral, and it stays neutral until
+ * a disarmed command frame is seen. Default builds are unchanged. */
+/* SWD_LINK=1: commands come only over the ST-Link (RTT); UART RX is not
+ * started, so a loose or shorted RX wire cannot inject anything. */
+#ifndef APP_RTT_RX_ONLY
+#define APP_RTT_RX_ONLY                0U
+#endif
+#if APP_RTT_RX_ONLY && !APP_RTT_LINK
+#error "SWD_LINK=1 needs RTT=1"
+#endif
+#ifndef APP_TELEOP_ENABLED
+#define APP_TELEOP_ENABLED             0U
+#endif
+#if APP_TELEOP_ENABLED
+#define APP_MOTOR_OUTPUT_LIMIT_US      300U   /* 1200..1800 us, horizontals incl. M8 */
+#define APP_TELEOP_VERTICAL_LIMIT_US   200U   /* 1300..1700 us, verticals */
+#define APP_TELEOP_AXIS_LIMIT_PERMILLE 300    /* yaw keys and heading lock, 300 = 90 us */
+#define APP_TELEOP_MOVE_LIMIT_PERMILLE 700    /* surge and sway, 700 = 210 us (M8: 300 us) */
+#define APP_TELEOP_YAW_TRIM_PERCENT    (-18)  /* yaw push per surge, from the Dec 24 2026 pool log */
+#define APP_TELEOP_SUM_LIMIT_PERMILLE  1000   /* |surge|+|sway|+|yaw| */
+#define APP_TELEOP_SLEW_PER_TICK       30     /* permille per 20 ms; release = instant 0 */
+#define APP_TELEOP_YAW_SETTLE_MS       400U   /* after Q/E release, before heading lock */
+#else
 #define APP_MOTOR_OUTPUT_LIMIT_US      300U
+#endif
 /* Laptop surge/sway/yaw axes stay ignored; firmware motion modes inject them. */
 #define APP_MANUAL_HORIZONTAL_ENABLED  0U
 #define APP_MOTION_MODES_ENABLED       1U
@@ -38,7 +63,7 @@
 #define APP_MOTION_HEADING_HOLD_ENABLED 1U
 /* Any motion mode (fwd/cruise/yawhold/…) keeps running if Bluetooth drops.
  * Laptop link timeout used to cancel FWD after ~0.5 s of silence. */
-#define APP_MOTION_SURVIVES_LINK_LOSS  1U
+#define APP_MOTION_SURVIVES_LINK_LOSS  (!APP_TELEOP_ENABLED)
 #define APP_CRUISE_SURVIVES_LINK_LOSS  APP_MOTION_SURVIVES_LINK_LOSS
 /* If depth-hold is also on, wait until depth is stable before locking yaw
  * and applying surge — so "arm + depth 0.5 + cruise on" together still
@@ -115,7 +140,7 @@
  * (PA11 TX -> Jetson RX pin 10) at APP_JETSON_LOG_BAUD 8N1, always on. The
  * Jetson never sends anything; USART6 RX is not used. */
 #ifndef APP_JETSON_LOG_USART6
-#define APP_JETSON_LOG_USART6          1U  /* ON: raw IMU/depth stream to Jetson on PA11 */
+#define APP_JETSON_LOG_USART6          0U
 #endif
 #define APP_JETSON_LOG_BAUD            230400U
 
@@ -133,7 +158,7 @@
  * one UART error can leave the STM32 deaf until reboot). 0 = original
  * behaviour. Kept 0 so the firmware behaves exactly as before. */
 #ifndef APP_COMM_UART_ERROR_RECOVERY
-#define APP_COMM_UART_ERROR_RECOVERY   0U
+#define APP_COMM_UART_ERROR_RECOVERY   APP_TELEOP_ENABLED
 #endif
 
 /* Closed-loop depth hold is requested from the HC-06 console with arm+depth.
@@ -141,7 +166,7 @@
 #define APP_DEPTH_HOLD_ENABLED                  1U
 /* Once depth-hold is latched from the laptop, keep chasing the target even if
  * Bluetooth drops (expected underwater). Clear only on disarm/estop/sensor fault. */
-#define APP_DEPTH_HOLD_SURVIVES_LINK_LOSS       1U
+#define APP_DEPTH_HOLD_SURVIVES_LINK_LOSS       (!APP_TELEOP_ENABLED)
 /*
  * Depth-hold PID (depth_controller.c). Output in heave permille:
  * 1000 = full vertical thrust = 300 us from 1500 (range stays 1200-1800).
@@ -153,7 +178,11 @@
  *                  dtune <hover> <deadband_m> <slew> [margin_m] [iclamp] [izone_m]
  */
 /* Shown by pid / dstat / ver so you can confirm what is flashed. */
-#define APP_FW_VERSION_NAME                     "depthfix2-jlog"
+#if APP_TELEOP_ENABLED
+#define APP_FW_VERSION_NAME                     "teleop3"
+#else
+#define APP_FW_VERSION_NAME                     "depthfix2"
+#endif
 #define APP_DEPTH_HOLD_KP                       2.0f
 #define APP_DEPTH_HOLD_KI                       0.05f
 #define APP_DEPTH_HOLD_KD                       1.5f
@@ -167,7 +196,11 @@
  *   negative = push UP   (heavy hull)
  * 150 = 45 us. Integral adds the rest of what the hull really needs.
  */
+#if APP_TELEOP_ENABLED
+#define APP_DEPTH_HOLD_HOVER_BIAS_PERMILLE (-230)  /* heavy hull, fitted on the Dec 24 2026 pool log */
+#else
 #define APP_DEPTH_HOLD_HOVER_BIAS_PERMILLE    (150)
+#endif
 /* Max integral contribution (permille). Small: the integral is only a trim;
  * a big wound-up integral is what drove the ROV to the pool bottom. */
 #define APP_DEPTH_HOLD_INTEGRAL_LIMIT_PERMILLE  300.0f
@@ -183,7 +216,12 @@
 /* Good depth samples in a row before the PID takes over again. */
 #define APP_DEPTH_HOLD_RESUME_GOOD_SAMPLES      5U
 /* Max depth output (permille). 1000 = full 300 us both dive and rise. */
+#if APP_TELEOP_ENABLED
+/* 667 permille = the 200 us vertical limit, so the integral sees saturation. */
+#define APP_DEPTH_HOLD_OUTPUT_LIMIT_PERMILLE   667.0f
+#else
 #define APP_DEPTH_HOLD_OUTPUT_LIMIT_PERMILLE   1000.0f
+#endif
 /* Light LPF only used if APP_KALMAN_ENABLED is 0. */
 #define APP_DEPTH_HOLD_MEASUREMENT_TAU_S        0.12f
 /* No P inside this band (integral and D keep running). */
@@ -215,18 +253,38 @@
 /* Classic yaw PID for in-place 180° turn (mag yaw). Same gain style as depth. */
 #define APP_YAW_HOLD_ENABLED                    1U
 /* Gentle yaw: a little Ki removes steady drift; Kd damps weave. */
+#if APP_TELEOP_ENABLED
+#define APP_YAW_HOLD_KP 0.03f  /* 50 permille per degree */
+#else
 #define APP_YAW_HOLD_KP                         0.05f
+#endif
+#if APP_TELEOP_ENABLED
+#define APP_YAW_HOLD_KI 0.01f  /* finds the steady push the hull needs */
+#else
 #define APP_YAW_HOLD_KI                         0.00f
+#endif
 #define APP_YAW_HOLD_KD                         0.00f
 #define APP_YAW_HOLD_KE                         1.0f
 #define APP_YAW_HOLD_KU                       100.0f
+#if APP_TELEOP_ENABLED
+#define APP_YAW_HOLD_SAT 0.18f  /* = the 300 permille yaw limit, so the integral cannot wind up */
+#else
 #define APP_YAW_HOLD_SAT                        1.0f
+#endif
 #define APP_YAW_HOLD_KN                        10.0f
 #define APP_YAW_HOLD_SAMPLE_TIME_S              0.02f
+#if APP_TELEOP_ENABLED
+#define APP_YAW_HOLD_DEADBAND_DEG 1.0f  /* was 4: allowed 4 deg of drift, then full kick */
+#else
 #define APP_YAW_HOLD_DEADBAND_DEG               4.0f
+#endif
 /* Was 10° — turn declared done early → return path a few deg off. */
 #define APP_YAW_HOLD_COMPLETE_DEG               5.0f
+#if APP_TELEOP_ENABLED
+#define APP_YAW_HOLD_PWM_BOOST_US 0.0f  /* no fixed kick */
+#else
 #define APP_YAW_HOLD_PWM_BOOST_US              20.0f
+#endif
 #define APP_YAW_HOLD_PWM_LIMIT_US             120.0f
 /* Log 2026-11-25: error and cmd same sign while yaw ran away → invert. */
 #define APP_YAW_HOLD_DIRECTION                 (-1)
@@ -284,6 +342,9 @@
 #error "Neutral-test mode cannot enable commanded motor outputs"
 #endif
 
+#if APP_TELEOP_ENABLED && APP_COMM_USE_HC06
+#error "TELEOP=1 needs the wired link: JETSON_RAW=1 JETSON_USART6=1"
+#endif
 #if (APP_MOTOR_OUTPUT_LIMIT_US > 300U)
 #error "Motor validation limit cannot exceed the configured PWM range"
 #endif

@@ -1,0 +1,12 @@
+[Unit]
+Description=ROV sensor recorder (Black Pill USART6 -> ~/rov_logs)
+After=multi-user.target
+
+[Service]
+User=ahmed
+ExecStart=/usr/bin/python3 /home/ahmed/rov_fw_v3/STM32_ROV_SD300_HC06/Jetson/record_sensors.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

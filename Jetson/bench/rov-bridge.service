@@ -1,0 +1,12 @@
+# Optional: start the bridge at boot (see README section 2).
+[Unit]
+Description=ROV bench bridge (Jetson UART <-> STM32, logger, dashboard 127.0.0.1:8765)
+
+[Service]
+ExecStart=/usr/bin/python3 %h/rov_fw_v3/STM32_ROV_SD300_HC06/Jetson/bench/rov_bridge.py --name boot
+Restart=always
+RestartSec=3
+TimeoutStopSec=5
+
+[Install]
+WantedBy=default.target

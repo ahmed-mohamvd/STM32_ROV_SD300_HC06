@@ -1,0 +1,20 @@
+# POOL: step response for PID tuning. 0.4 -> 0.8 -> 0.4 m, 30 s each.
+# Set the gains you want to test BEFORE starting, e.g.: rov pid 2.0 0.05 1.5
+# ~2 min, ends at the surface. Then: rov analyze
+new depth_steps
+raw on
+pid
+clear
+arm
+depth 0.4
+wait 30
+mark step 0.4 -> 0.8
+depth 0.8
+wait 30
+mark step 0.8 -> 0.4
+depth 0.4
+wait 30
+mark surfacing
+depth 0
+wait 10
+disarm

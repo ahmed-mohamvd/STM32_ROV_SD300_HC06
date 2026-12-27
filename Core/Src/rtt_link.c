@@ -10,6 +10,12 @@
 #define RTT_UP_SIZE      8192U
 #define RTT_DOWN_SIZE    512U
 #define RTT_POLL_MS      5U
+/* Mirror whichever UART carries the link (was USART1 only: silent on --u6). */
+#if APP_COMM_USE_HC06
+#define RTT_MIRROR_UART  USART1
+#else
+#define RTT_MIRROR_UART  USART6
+#endif
 
 /* Layout must match SEGGER_RTT_CB (OpenOCD searches RAM for acID). */
 typedef struct
@@ -143,7 +149,7 @@ HAL_StatusTypeDef RttLink_UART_Transmit(UART_HandleTypeDef *huart,
 {
   HAL_StatusTypeDef status = HAL_UART_Transmit(huart, data, size, timeout);
 
-  if ((status == HAL_OK) && (huart->Instance == USART1))
+  if ((status == HAL_OK) && (huart->Instance == RTT_MIRROR_UART))
   {
     RttLink_WriteUp(data, size);
   }
@@ -155,7 +161,7 @@ HAL_StatusTypeDef RttLink_UART_Transmit_IT(UART_HandleTypeDef *huart,
 {
   HAL_StatusTypeDef status = HAL_UART_Transmit_IT(huart, data, size);
 
-  if ((status == HAL_OK) && (huart->Instance == USART1))
+  if ((status == HAL_OK) && (huart->Instance == RTT_MIRROR_UART))
   {
     RttLink_WriteUp(data, size);
   }
