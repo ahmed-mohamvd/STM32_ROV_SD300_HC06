@@ -28,6 +28,7 @@ extern "C" {
 
 /* Includes ------------------------------------------------------------------*/
 #include "stm32f4xx_hal.h"
+#include <stdbool.h>
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -56,6 +57,8 @@ void Error_Handler(void);
 
 void ROV_ForceNeutralOutputs(void);
 void ROV_EnterSystemBootloader(void);
+/* true = 25 MHz crystal, false = internal HSI (the crystal did not start). */
+bool ROV_ClockIsHse(void);
 
 /* USER CODE END EFP */
 

@@ -1,5 +1,14 @@
 # STM32F411 ROV Controller (HC-06)
 
+> **teleop3 branch:** keyboard driving from the Jetson, now for the GY-BNO08X IMU.
+> This version has been built but never run on the robot. Test it with the propellers off.
+> The version for the old BNO055 is the commit before this one.
+> Do not use `pid` or `dstat` here: the UART task stack is too small and the board can
+> freeze (fixed on `main`). Commands go only over the ST-Link, so start the Jetson bridge
+> with `--port rtt`. Bluetooth does not work with this build.
+>
+> `make -f Makefile.linux JETSON_RAW=1 JETSON_USART6=1 RTT=1 SWD_LINK=1 TELEOP=1 -j8`
+
 **Pool / cruise handbook:** [`Docs/ROV_POOL_TEST_HANDBOOK.md`](Docs/ROV_POOL_TEST_HANDBOOK.md)
 
 Low-level controller for a student ROV on an **STM32F411CEU6 BlackPill**:

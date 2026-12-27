@@ -19,6 +19,8 @@
  *   RI t h r p ax ay az gx gy gz mx my mz c ok
  *      BNO055 read: heading/roll/pitch centi-deg, raw accel (1 m/s^2 = 100),
  *      raw gyro (1 dps = 16), raw mag (1 uT = 16), CALIB_STAT byte, ok flag.
+ *      BNO08X build: same line, but ax ay az mx my mz c are always 0 (not
+ *      measured), and h is relative to the IMU start, not to north.
  *   RP t sp z f v P I D u fl
  *      Depth PID update: setpoint mm, raw depth mm, filtered depth mm,
  *      velocity mm/s, P/I/D terms permille, output permille (after slew),

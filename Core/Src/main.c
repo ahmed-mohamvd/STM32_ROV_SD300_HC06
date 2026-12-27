@@ -109,7 +109,20 @@ void ROV_EnterSystemBootloader(void)
   while ((RCC->CFGR & RCC_CFGR_SWS_Msk) != 0U)
   {
   }
-  RCC->CR &= ~(RCC_CR_PLLON | RCC_CR_HSEON);
+  /* Back to the reset clock state: PLL off, then the crystal off (it may only
+   * stop once nothing uses it), then the PLL source back to HSI. The waits are
+   * bounded so the update can never hang here. */
+  RCC->CR &= ~RCC_CR_PLLON;
+  for (volatile uint32_t wait = 0U;
+       ((RCC->CR & RCC_CR_PLLRDY) != 0U) && (wait < 100000U); ++wait)
+  {
+  }
+  RCC->CR &= ~(RCC_CR_HSEON | RCC_CR_HSEBYP | RCC_CR_CSSON);
+  for (volatile uint32_t wait = 0U;
+       ((RCC->CR & RCC_CR_HSERDY) != 0U) && (wait < 100000U); ++wait)
+  {
+  }
+  RCC->PLLCFGR = 0x24003010UL;   /* reset value, RM0383 */
   RCC->CFGR = 0U;
 
   __disable_irq();
@@ -165,26 +178,37 @@ int main(void)
   return 0;
 }
 
-void SystemClock_Config(void)
+/* Starts the PLL from one source and switches to it. 100 MHz either way:
+ *   HSE 25 MHz / 25 * 200 / 2     HSI 16 MHz / 8 * 100 / 2 */
+static HAL_StatusTypeDef SystemClock_Start(bool use_hse)
 {
   RCC_OscInitTypeDef RCC_OscInitStruct = {0};
   RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
 
-  __HAL_RCC_PWR_CLK_ENABLE();
-  __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE1);
-
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
-  RCC_OscInitStruct.HSIState = RCC_HSI_ON;
-  RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+  if (use_hse)
+  {
+    RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+    RCC_OscInitStruct.HSEState = RCC_HSE_ON;
+    RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+    RCC_OscInitStruct.PLL.PLLM = 25;
+    RCC_OscInitStruct.PLL.PLLN = 200;
+    RCC_OscInitStruct.PLL.PLLQ = 4;
+  }
+  else
+  {
+    RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+    RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+    RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+    RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
+    RCC_OscInitStruct.PLL.PLLM = 8;
+    RCC_OscInitStruct.PLL.PLLN = 100;
+    RCC_OscInitStruct.PLL.PLLQ = 7;
+  }
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
-  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
-  RCC_OscInitStruct.PLL.PLLM = 8;
-  RCC_OscInitStruct.PLL.PLLN = 100;
   RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
-  RCC_OscInitStruct.PLL.PLLQ = 7;
   if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
   {
-    Error_Handler();
+    return HAL_ERROR;
   }
 
   RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK |
@@ -193,11 +217,30 @@ void SystemClock_Config(void)
   RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
   RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
   RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+  return HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_3);
+}
 
-  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_3) != HAL_OK)
+void SystemClock_Config(void)
+{
+  __HAL_RCC_PWR_CLK_ENABLE();
+  __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE1);
+
+  if (SystemClock_Start(true) == HAL_OK)
+  {
+    return;
+  }
+
+  /* Crystal missing or dead: run from the internal oscillator as before. */
+  (void)HAL_RCC_DeInit();
+  if (SystemClock_Start(false) != HAL_OK)
   {
     Error_Handler();
   }
+}
+
+bool ROV_ClockIsHse(void)
+{
+  return __HAL_RCC_GET_PLL_OSCSOURCE() == RCC_PLLSOURCE_HSE;
 }
 
 /* USER CODE BEGIN 4 */
