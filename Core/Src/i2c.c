@@ -21,6 +21,7 @@
 #include "i2c.h"
 
 /* USER CODE BEGIN 0 */
+#include "app_mode.h"
 
 /* USER CODE END 0 */
 
@@ -56,6 +57,14 @@ void MX_I2C1_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN I2C1_Init 2 */
+#if APP_USE_BNO08X
+  /* The GY-BNO08X was tested at 400 kHz. */
+  hi2c1.Init.ClockSpeed = 400000;
+  if (HAL_I2C_Init(&hi2c1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+#endif
 
   /* USER CODE END I2C1_Init 2 */
 

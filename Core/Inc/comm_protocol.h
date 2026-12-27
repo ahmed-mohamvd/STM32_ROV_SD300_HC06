@@ -74,6 +74,9 @@ typedef struct
   /* Local-only fields used by the STM32 control and diagnostics.  The packet
    * encoder intentionally does not transmit these in protocol version 1. */
   uint32_t depth_sample_at_ms;
+  uint32_t imu_sample_at_ms;
+  /* Changes when the IMU restarted and its heading zero moved. */
+  uint32_t yaw_epoch;
   int32_t pressure_pa;
   int16_t temperature_cdeg;
 } TelemetrySnapshot_t;

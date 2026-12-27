@@ -89,7 +89,13 @@
 
 /* Software timer definitions. */
 #define configUSE_TIMERS                         1
+/* The RTT=1 build takes commands in the timer task: it must not wait behind
+ * the IMU and sensor tasks (osPriorityLow). 24 = osPriorityNormal, below control. */
+#if defined(APP_RTT_LINK) && APP_RTT_LINK
+#define configTIMER_TASK_PRIORITY                ( 24 )
+#else
 #define configTIMER_TASK_PRIORITY                ( 2 )
+#endif
 #define configTIMER_QUEUE_LENGTH                 10
 #define configTIMER_TASK_STACK_DEPTH             256
 

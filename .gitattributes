@@ -1,0 +1,5 @@
+# These run on Linux or in make: CRLF line endings break them.
+Makefile.linux text eol=lf
+*.sh           text eol=lf
+*.service      text eol=lf
+Jetson/**      text=auto eol=lf

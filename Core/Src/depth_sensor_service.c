@@ -3,6 +3,8 @@
 #include "ms5837_30ba.h"
 #include "app_mode.h"
 #include "raw_stream.h"
+#include "FreeRTOS.h"
+#include "task.h"
 
 #define DEPTH_SAMPLE_PERIOD_MS       100U
 #define DEPTH_SURFACE_SAMPLE_COUNT    32U
@@ -43,6 +45,9 @@ static void DepthSensorService_RecoverBus(void)
   GPIO_InitTypeDef gpio = {0};
   uint8_t pulse;
 
+  /* The IMU task also changes GPIOB pin modes (PB6/PB7). Pin set-up is
+   * read-modify-write, so no other task may run in the middle of it. */
+  vTaskSuspendAll();
   (void)HAL_I2C_DeInit(depthI2c);
 
   __HAL_RCC_GPIOA_CLK_ENABLE();
@@ -54,6 +59,7 @@ static void DepthSensorService_RecoverBus(void)
   HAL_GPIO_Init(GPIOA, &gpio);
   gpio.Pin = GPIO_PIN_4;
   HAL_GPIO_Init(GPIOB, &gpio);
+  (void)xTaskResumeAll();
   HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_SET);
   HAL_GPIO_WritePin(GPIOB, GPIO_PIN_4, GPIO_PIN_SET);
   HAL_Delay(1U);
@@ -74,7 +80,9 @@ static void DepthSensorService_RecoverBus(void)
   HAL_GPIO_WritePin(GPIOB, GPIO_PIN_4, GPIO_PIN_SET);
   HAL_Delay(1U);
 
+  vTaskSuspendAll();
   MX_I2C3_Init();
+  (void)xTaskResumeAll();
 }
 
 /* Count a failure; after a few in a row, free the bus (rate limited). */

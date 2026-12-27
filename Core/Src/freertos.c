@@ -39,7 +39,9 @@
 #include "kalman_1d.h"
 #include "raw_stream.h"
 #include "i2c.h"
-#if APP_USE_BNO055
+#if APP_USE_BNO08X
+#include "imu_service.h"
+#elif APP_USE_BNO055
 #include "bno055.h"
 #else
 #include "mpu6050.h"
@@ -173,8 +175,9 @@ typedef struct
 } DepthStats_t;
 static DepthStats_t s_depthStats;
 static volatile uint8_t depthStatsClearRequest = 1U;
-static const char s_fwVersionLine[] =
-    "FW " APP_FW_VERSION_NAME " " __DATE__ " " __TIME__ "\r\n";
+/* "CLK=HSI" becomes "CLK=HSE" at boot when the 25 MHz crystal is in use. */
+static char s_fwVersionLine[] =
+    "FW " APP_FW_VERSION_NAME " " __DATE__ " " __TIME__ " CLK=HSI\r\n";
 /* Mirrored live gains for ASCII "PID" queries from uartTask. */
 static volatile float liveDepthPidKp = APP_DEPTH_HOLD_KP;
 static volatile float liveDepthPidKi = APP_DEPTH_HOLD_KI;
@@ -269,7 +272,9 @@ static SemaphoreHandle_t commUartTxDoneSemaphoreHandle;
 static osThreadId_t telemetryTaskHandle;
 static osThreadId_t sensorTaskHandle;
 static osThreadId_t controlSafetyTaskHandle;
-#if APP_USE_BNO055
+#if APP_USE_BNO08X
+/* The BNO08X lives in imu_service.c. */
+#elif APP_USE_BNO055
 static BNO055_t bno055;
 #else
 extern MPU6050_t mpu6050;
@@ -303,7 +308,8 @@ const osThreadAttr_t ledTask_attributes = {
 osThreadId_t uartTaskHandle;
 const osThreadAttr_t uartTask_attributes = {
   .name = "uartTask",
-  .stack_size = 256 * 4,
+  /* 256 words overflowed (PID / DSTAT text formatting) and froze the board. */
+  .stack_size = 768 * 4,
   .priority = (osPriority_t) osPriorityNormal,
 };
 
@@ -356,6 +362,8 @@ static void DepthStats_Tick(uint32_t now_ms, bool sample_ok,
 static void SendYawPidGainsMessage(float kp, float ki, float kd);
 static int16_t Sensor_DegreesToCentidegrees(float degrees);
 static int32_t Sensor_MetresToMillimetres(float metres);
+static bool Control_ImuUsable(const TelemetrySnapshot_t *telemetry,
+                              uint16_t valid_flag, uint32_t now_ms);
 #if APP_USE_BNO055
 static float Sensor_Heading360ToYaw180(float heading_deg);
 #endif
@@ -373,6 +381,11 @@ void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
   */
 void MX_FREERTOS_Init(void) {
   /* USER CODE BEGIN Init */
+  if (ROV_ClockIsHse())
+  {
+    /* Last letter before "\r\n" and the end of the string. */
+    s_fwVersionLine[sizeof(s_fwVersionLine) - 4U] = 'E';
+  }
 
   /* USER CODE END Init */
 
@@ -471,6 +484,10 @@ void MX_FREERTOS_Init(void) {
   {
     Error_Handler();
   }
+#if APP_USE_BNO08X
+  /* No Error_Handler: without the IMU the ROV still has depth and motors. */
+  (void)ImuService_Start();
+#endif
 #endif
   /* USER CODE END RTOS_THREADS */
 
@@ -2778,6 +2795,7 @@ static void StartControlSafetyTask(void *argument)
   uint32_t nowMs;
   uint32_t lastDepthSampleMs = 0U;
   uint32_t lastYawUpdateMs = 0U;
+  uint32_t yawEpochSeen = 0U;
 #if APP_PITCH_HOLD_ENABLED
   uint32_t lastPitchUpdateMs = 0U;
   float pitchUpdatePeriodS;
@@ -3333,6 +3351,42 @@ static void StartControlSafetyTask(void *argument)
         }
       }
 
+      /* The IMU restarted: its heading zero moved, so every remembered yaw is
+       * wrong now. Never steer to an old target. A turn is stopped (nobody
+       * knows how far it got); a heading hold steers 0 until the yaw is valid
+       * again and then locks the heading of that moment. */
+      if (CommInterface_GetTelemetry(&telemetry, pdMS_TO_TICKS(10U)) &&
+          (telemetry.yaw_epoch != yawEpochSeen))
+      {
+        const bool yawWasActive = YawController_IsActive(&yawController);
+
+        yawEpochSeen = telemetry.yaw_epoch;
+        YawController_Cancel(&yawController);
+        motionYawPermille = 0;
+        lastYawUpdateMs = 0U;
+#if APP_VIDEO_MISSION_ENABLED
+        videoOutboundYawValid = false;
+        videoSettleYawSinSum = 0.0f;
+        videoSettleYawCosSum = 0.0f;
+        videoSettleYawSamples = 0U;
+#endif
+        if (yawWasActive && (motionMode == (uint8_t)MOTION_MODE_YAW_TURN))
+        {
+          motionMode = (uint8_t)MOTION_MODE_OFF;
+          motionMissionLatched = 0U;
+#if APP_VIDEO_MISSION_ENABLED
+          VideoMission_Clear();
+          videoLegStartMs = 0U;
+#endif
+          CommTest_UART_SendText((const uint8_t *)"YAW LOST\r\n", 10U);
+        }
+        else if (yawWasActive)
+        {
+          headingHoldStartRequest = 1U;
+          CommTest_UART_SendText((const uint8_t *)"YAW RELOCK\r\n", 12U);
+        }
+      }
+
       if ((verticalForceMode == 0) &&
           (motionMode != (uint8_t)MOTION_MODE_OFF) &&
           ((activeCommand.control_flags & COMM_COMMAND_ARM_REQUEST) != 0U))
@@ -3591,7 +3645,7 @@ static void StartControlSafetyTask(void *argument)
            * Depth hold is not required — leave hold off for surface tests. */
           if (cruiseReady &&
               CommInterface_GetTelemetry(&telemetry, pdMS_TO_TICKS(10U)) &&
-              ((telemetry.status_flags & COMM_STATUS_YAW_VALID) != 0U))
+              Control_ImuUsable(&telemetry, COMM_STATUS_YAW_VALID, nowMs))
           {
             float yawDeg = (float)telemetry.yaw_cdeg / 100.0f;
             bool holdComplete = false;
@@ -3705,7 +3759,7 @@ static void StartControlSafetyTask(void *argument)
         {
           activeCommand.surge_permille = 0;
           if (CommInterface_GetTelemetry(&telemetry, pdMS_TO_TICKS(10U)) &&
-              ((telemetry.status_flags & COMM_STATUS_YAW_VALID) != 0U))
+              Control_ImuUsable(&telemetry, COMM_STATUS_YAW_VALID, nowMs))
           {
             float yawDeg = (float)telemetry.yaw_cdeg / 100.0f;
 
@@ -4078,7 +4132,7 @@ static void StartControlSafetyTask(void *argument)
           ))
       {
         if (CommInterface_GetTelemetry(&telemetry, pdMS_TO_TICKS(10U)) &&
-            ((telemetry.status_flags & COMM_STATUS_ATTITUDE_VALID) != 0U))
+            Control_ImuUsable(&telemetry, COMM_STATUS_ATTITUDE_VALID, nowMs))
         {
           float pitchDeg = (float)telemetry.pitch_cdeg / 100.0f;
           float pitchTargetDeg = 0.0f;
@@ -4335,6 +4389,7 @@ static void StartControlSafetyTask(void *argument)
   }
 }
 
+#if !APP_USE_BNO08X /* the BNO08X driver frees its own bus */
 /* I2C1 (BNO055, or legacy MPU6050 + HW-290) can hang after a reset or a
  * glitch (slave holding SDA low). Release the pins, clock the bus free with
  * up to nine SCL pulses, then re-initialise the peripheral. */
@@ -4370,6 +4425,44 @@ static void Sensor_RecoverI2c1(void)
 
   MX_I2C1_Init();
 }
+#endif
+
+#if APP_RAW_STREAM_ENABLED && APP_USE_BNO08X
+static int16_t Sensor_GyroToRaw(float dps)
+{
+  const float scaled = dps * 16.0f; /* RI line: 1 dps = 16, as before */
+
+  if (scaled > 32767.0f)
+  {
+    return 32767;
+  }
+  if (scaled < -32768.0f)
+  {
+    return -32768;
+  }
+  return (int16_t)scaled;
+}
+
+static void Sensor_PushRawImu(const ImuSnapshot_t *imu, uint8_t ok)
+{
+  RawRecord_t record;
+  uint8_t axis;
+
+  record.type = (uint8_t)RAW_REC_IMU;
+  record.u.imu.heading_cdeg = Sensor_DegreesToCentidegrees(imu->yaw_deg);
+  record.u.imu.roll_cdeg = Sensor_DegreesToCentidegrees(imu->roll_deg);
+  record.u.imu.pitch_cdeg = Sensor_DegreesToCentidegrees(imu->pitch_deg);
+  for (axis = 0U; axis < 3U; ++axis)
+  {
+    record.u.imu.gyr[axis] = Sensor_GyroToRaw(imu->gyro_dps[axis]);
+    record.u.imu.acc[axis] = 0; /* not measured */
+    record.u.imu.mag[axis] = 0; /* not measured */
+  }
+  record.u.imu.calib = 0U;      /* the BNO08X path has no such value */
+  record.u.imu.ok = ok;
+  RawStream_Push(&record);
+}
+#endif
 
 #if APP_RAW_STREAM_ENABLED && APP_USE_BNO055
 static void Sensor_PushRawImu(uint8_t ok)
@@ -4396,23 +4489,33 @@ static void Sensor_PushRawImu(uint8_t ok)
 
 static void StartSensorTask(void *argument)
 {
+#if !APP_USE_BNO08X
   uint32_t lastI2c1RecoverMs = 0U;
   uint8_t magFailCount = 0U;
+#endif
   TelemetrySnapshot_t telemetry;
   DepthSensorSnapshot_t depthSnapshot;
   uint32_t nowMs;
   uint32_t lastImuDataMs = 0U;
-  uint32_t lastMagDataMs = 0U;
-  uint32_t lastImuRetryMs;
   bool imuDetected = false;
-  bool magDetected = false;
   bool imuInitialized = false;
-  bool magInitialized = false;
   bool imuValid = false;
-  bool magValid = false;
   float filteredYawDeg = 0.0f;
   TickType_t lastWakeTime;
-#if APP_USE_BNO055
+#if !APP_USE_BNO08X
+  uint32_t lastMagDataMs = 0U;
+  uint32_t lastImuRetryMs;
+  bool magDetected = false;
+  bool magInitialized = false;
+  bool magValid = false;
+#endif
+#if APP_USE_BNO08X
+  ImuSnapshot_t imuSnapshot;
+#if APP_RAW_STREAM_ENABLED
+  uint32_t lastImuLogMs = 0U;
+  uint32_t lastImuLogSample = 0U;
+#endif
+#elif APP_USE_BNO055
   uint32_t lastBnoReadMs = 0U;
   uint8_t bnoAddr = BNO055_ADDR_A_7BIT;
   const uint8_t bnoCandidates[2] = {BNO055_ADDR_A_7BIT, BNO055_ADDR_B_7BIT};
@@ -4435,8 +4538,10 @@ static void StartSensorTask(void *argument)
   /* Let power and the shared telemetry snapshot settle before sensor reset. */
   osDelay(100U);
   nowMs = HAL_GetTick();
+#if !APP_USE_BNO08X
   lastImuRetryMs = nowMs - SENSOR_RETRY_PERIOD_MS;
-#if !APP_USE_BNO055
+#endif
+#if APP_USE_MPU6050
   lastMagRetryMs = nowMs - SENSOR_RETRY_PERIOD_MS;
 #if APP_KALMAN_ENABLED
   Kalman1D_Init(&yawKalman, APP_KALMAN_YAW_Q, APP_KALMAN_YAW_R);
@@ -4453,6 +4558,7 @@ static void StartSensorTask(void *argument)
     /* Depth first: depth hold must never wait for the IMU / magnetometer. */
     DepthSensorService_Update(nowMs);
 
+#if !APP_USE_BNO08X
     /* Attitude path dead for too long -> free and restart I2C1. */
     if (imuInitialized &&
         (((nowMs - lastImuDataMs) > SENSOR_I2C_RECOVER_TIMEOUT_MS) ||
@@ -4468,17 +4574,46 @@ static void StartSensorTask(void *argument)
       imuValid = false;
       magValid = false;
       magFailCount = 0U;
-#if !APP_USE_BNO055 && APP_KALMAN_ENABLED
+#if APP_USE_MPU6050 && APP_KALMAN_ENABLED
       Kalman1D_Reset(&yawKalman);
 #endif
       lastImuRetryMs = nowMs;
-#if !APP_USE_BNO055
+#if APP_USE_MPU6050
       lastMagRetryMs = nowMs;
 #endif
       nowMs = HAL_GetTick();
     }
+#endif /* !APP_USE_BNO08X */
 
-#if APP_USE_BNO055
+#if APP_USE_BNO08X
+    /* The IMU task does all the I2C work; this only copies the result. */
+    ImuService_GetSnapshot(&imuSnapshot);
+    nowMs = HAL_GetTick();
+    imuDetected = imuSnapshot.detected;
+    imuInitialized = imuSnapshot.running;
+    imuValid = imuSnapshot.valid;
+    lastImuDataMs = imuSnapshot.last_data_ms;
+    filteredYawDeg = imuSnapshot.yaw_deg;
+    if (imuValid)
+    {
+      /* imuDbgAccel and imuDbgGyro stay 0: the old build put the BNO055
+       * calibration levels there and the BNO08X path has none. */
+      imuDbgRollCdeg = Sensor_DegreesToCentidegrees(imuSnapshot.roll_deg);
+      imuDbgPitchCdeg = Sensor_DegreesToCentidegrees(imuSnapshot.pitch_deg);
+    }
+#if APP_RAW_STREAM_ENABLED
+    if (imuInitialized && RawStream_IsEnabled() &&
+        ((nowMs - lastImuLogMs) >= IMU_SAMPLE_PERIOD_MS))
+    {
+      lastImuLogMs = nowMs;
+      Sensor_PushRawImu(&imuSnapshot,
+                        (imuValid &&
+                         (imuSnapshot.sample_count != lastImuLogSample)) ?
+                            1U : 0U);
+      lastImuLogSample = imuSnapshot.sample_count;
+    }
+#endif
+#elif APP_USE_BNO055
     /* Adafruit BNO055 NDOF on I2C1 (ADR low=0x28, high=0x29). */
     if ((!imuInitialized) &&
         ((nowMs - lastImuRetryMs) >= SENSOR_RETRY_PERIOD_MS) &&
@@ -4698,7 +4833,7 @@ static void StartSensorTask(void *argument)
     {
       lastImuStartMs = nowMs;
     }
-#endif /* APP_USE_BNO055 */
+#endif /* IMU type */
 
     /* Proven SD300/MS5837 driver on the robot's original I2C3 connector. */
     DepthSensorService_GetSnapshot(&depthSnapshot);
@@ -4724,14 +4859,25 @@ static void StartSensorTask(void *argument)
         telemetry.status_flags |= COMM_STATUS_DEPTH_SENSOR_DETECTED;
       }
 
+#if APP_USE_BNO08X
+      /* No magnetometer in use: MAGNETOMETER_DETECTED stays off. */
+      telemetry.yaw_epoch = imuSnapshot.yaw_epoch;
+#else
       if (magDetected)
       {
         telemetry.status_flags |= COMM_STATUS_MAGNETOMETER_DETECTED;
       }
+#endif
 
       if (imuValid)
       {
-#if APP_USE_BNO055
+        telemetry.imu_sample_at_ms = lastImuDataMs;
+#if APP_USE_BNO08X
+        telemetry.roll_cdeg =
+            Sensor_DegreesToCentidegrees(imuSnapshot.roll_deg);
+        telemetry.pitch_cdeg =
+            Sensor_DegreesToCentidegrees(imuSnapshot.pitch_deg);
+#elif APP_USE_BNO055
         telemetry.roll_cdeg = Sensor_DegreesToCentidegrees(bno055.roll_deg);
         telemetry.pitch_cdeg = Sensor_DegreesToCentidegrees(bno055.pitch_deg);
 #else
@@ -4746,7 +4892,11 @@ static void StartSensorTask(void *argument)
         telemetry.pitch_cdeg = 0;
       }
 
+#if APP_USE_BNO08X
+      if (imuValid)
+#else
       if (imuValid && magValid)
+#endif
       {
         telemetry.yaw_cdeg =
             Sensor_DegreesToCentidegrees(filteredYawDeg);
@@ -4773,12 +4923,14 @@ static void StartSensorTask(void *argument)
         telemetry.depth_mm = 0;
       }
 
-      if ((!imuInitialized) || (!magInitialized) ||
-          (!depthSnapshot.initialized) ||
-          (imuInitialized &&
-           ((nowMs - lastImuDataMs) > SENSOR_FAULT_TIMEOUT_MS)) ||
+      if ((!imuInitialized) || (!depthSnapshot.initialized) ||
+#if !APP_USE_BNO08X
+          (!magInitialized) ||
           (magInitialized &&
            ((nowMs - lastMagDataMs) > SENSOR_FAULT_TIMEOUT_MS)) ||
+#endif
+          (imuInitialized &&
+           ((nowMs - lastImuDataMs) > SENSOR_FAULT_TIMEOUT_MS)) ||
           (depthSnapshot.initialized &&
            ((nowMs - depthSnapshot.last_data_ms) >
             SENSOR_FAULT_TIMEOUT_MS)))
@@ -4791,6 +4943,16 @@ static void StartSensorTask(void *argument)
 
     vTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(SENSOR_TASK_PERIOD_MS));
   }
+}
+
+/* The flag alone is not enough: a slow depth sensor recovery can delay the
+ * task that clears it, so the control task checks the sample age as well. */
+static bool Control_ImuUsable(const TelemetrySnapshot_t *telemetry,
+                              uint16_t valid_flag, uint32_t now_ms)
+{
+  return ((telemetry->status_flags & valid_flag) != 0U) &&
+         ((int32_t)(now_ms - telemetry->imu_sample_at_ms) <=
+          (int32_t)APP_YAW_SENSOR_STALE_MS);
 }
 
 static int16_t Sensor_DegreesToCentidegrees(float degrees)

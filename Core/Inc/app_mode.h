@@ -8,8 +8,16 @@
  * - motion modes (forward/back/yaw180) may drive horizontals with depth-hold
  * - PWM is hard-clamped around 1500 us for first live tests
  */
-/* 1 = Adafruit BNO055 on I2C1 (replaces MPU6050 + HW-290 yaw path). */
-#define APP_USE_BNO055                          1U
+/* IMU on I2C1 (PB6 SCL, PB7 SDA). Set at most one to 1; both 0 = the legacy
+ * MPU6050 + HW-290 path.
+ * BNO08X: GY-BNO08X, own task (imu_service.c), no magnetometer.
+ * BNO055: old Adafruit board, kept in the tree but not used. */
+#define APP_USE_BNO08X                          1U
+#define APP_USE_BNO055                          0U
+#if APP_USE_BNO08X && APP_USE_BNO055
+#error "Select only one IMU"
+#endif
+#define APP_USE_MPU6050 ((APP_USE_BNO08X == 0U) && (APP_USE_BNO055 == 0U))
 #define APP_SENSOR_TASK_ENABLED        1U
 #define APP_MOTOR_NEUTRAL_TEST         0U
 #define APP_SINGLE_MOTOR_TEST_ENABLED  1U
@@ -155,7 +163,7 @@
  * and: dtune <hover_permille> <deadband_m> <dive_boost_us> <rise_boost_us>
  */
 /* Shown by pid / dstat / ver so you can confirm what is flashed. */
-#define APP_FW_VERSION_NAME                     "olddepth-hover1-omni"
+#define APP_FW_VERSION_NAME                     "olddepth-hover1-omni-bno08x"
 #define APP_DEPTH_HOLD_KP                       2.0f
 #define APP_DEPTH_HOLD_KI                       0.0f
 #define APP_DEPTH_HOLD_KD                       0.7f
